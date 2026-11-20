@@ -1,3 +1,0 @@
-MY_VERSION_1.0 {
-    global: foo; chdir;
-};

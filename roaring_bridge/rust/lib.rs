@@ -20,6 +20,33 @@ pub struct RoaringBitmap32 {
     inner: RoaringBitmap,
 }
 
+/// A lightweight, copyable forward cursor for batched reads via [`RoaringBitmap32::ReadMany`].
+///
+/// The cursor holds no reference to the bitmap, is trivially copyable across FFI, and can be
+/// saved and restored for rollback.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoaringBitmap32Cursor {
+    next_start: u32,
+    finished: bool,
+}
+
+#[allow(non_snake_case)]
+impl RoaringBitmap32Cursor {
+    /// Creates a cursor positioned at the first value `>= start`.
+    pub fn At(start: u32) -> Self {
+        Self { next_start: start, finished: false }
+    }
+
+    /// Returns true once `ReadMany` has observed the end of the bitmap.
+    ///
+    /// Guaranteed to be true after any short read (`count < buffer.len()`) or after reading
+    /// `u32::MAX`; if a full batch ends on the bitmap's maximum value `< u32::MAX`, this may
+    /// remain false until the next non-empty `ReadMany` call returns `0`.
+    pub fn IsFinished(&self) -> bool {
+        self.finished
+    }
+}
+
 // Since this is used to generate C++ we use the C++ style guide for naming.
 // See https://google.github.io/styleguide/cppguide.html
 #[allow(non_snake_case)]
@@ -30,6 +57,7 @@ impl RoaringBitmap32 {
     }
 
     /// Adds a value. Returns true if the value was absent.
+    #[inline]
     pub fn Insert(&mut self, value: u32) -> bool {
         self.inner.insert(value)
     }
@@ -41,6 +69,7 @@ impl RoaringBitmap32 {
 
     /// Adds all values in the half-open range [min, max).
     /// Returns the number of values inserted.
+    #[inline]
     pub fn InsertRange(&mut self, min: u32, max: u32) -> u64 {
         if min >= max {
             return 0;
@@ -50,17 +79,20 @@ impl RoaringBitmap32 {
 
     /// Adds all values in the closed range [min, max].
     /// Returns the number of values inserted.
+    #[inline]
     pub fn InsertRangeClosed(&mut self, min: u32, max: u32) -> u64 {
         self.inner.insert_range(min..=max)
     }
 
     /// Removes a value. Returns true if the value was present.
+    #[inline]
     pub fn Remove(&mut self, value: u32) -> bool {
         self.inner.remove(value)
     }
 
     /// Removes all values in the half-open range [min, max).
     /// Returns the number of values removed.
+    #[inline]
     pub fn RemoveRange(&mut self, min: u32, max: u32) -> u64 {
         if min >= max {
             return 0;
@@ -70,6 +102,7 @@ impl RoaringBitmap32 {
 
     /// Removes all values in the closed range [min, max].
     /// Returns the number of values removed.
+    #[inline]
     pub fn RemoveRangeClosed(&mut self, min: u32, max: u32) -> u64 {
         self.inner.remove_range(min..=max)
     }
@@ -188,6 +221,7 @@ impl RoaringBitmap32 {
     /// Returns a copy of the bitmap with all values shifted by `offset`.
     ///
     /// Values that fall outside the range [0, 2^32) are dropped.
+    #[inline]
     pub fn AddOffset(&self, offset: i64) -> Self {
         if offset == 0 {
             return self.clone();
@@ -222,6 +256,7 @@ impl RoaringBitmap32 {
     /// Locates the container holding `value` with a binary search, so the cost does not grow
     /// with the number of values before `value`. Returns the same value that CRoaring's
     /// `roaring_uint32_iterator_move_equalorlarger` moves an iterator to.
+    #[inline]
     pub fn FirstAtOrAfter(&self, value: u32) -> Option<u32> {
         self.inner.range(value..).next()
     }
@@ -237,8 +272,28 @@ impl RoaringBitmap32 {
     /// binary search, so larger buffers spread that cost over more values. The values match
     /// what CRoaring's `roaring_uint32_iterator_read` returns from an iterator positioned at
     /// `start`.
+    #[inline]
     pub fn CopyValuesFrom(&self, start: u32, buffer: &mut [u32]) -> usize {
         self.inner.range(start..).next_many(buffer).len()
+    }
+
+    /// Copies up to `buffer.len()` values in ascending order starting from `cursor`, advancing
+    /// `cursor` past the copied values.
+    ///
+    /// Returns the number of values copied. Elements of `buffer` past the returned count are left
+    /// untouched, and a count of `0` (for a non-empty `buffer`) means no values remain.
+    #[inline]
+    pub fn ReadMany(&self, cursor: &mut RoaringBitmap32Cursor, buffer: &mut [u32]) -> usize {
+        if buffer.is_empty() || cursor.finished {
+            return 0;
+        }
+        let n = self.inner.range(cursor.next_start..).next_many(buffer).len();
+        if n < buffer.len() || buffer[n - 1] == u32::MAX {
+            cursor.finished = true;
+        } else {
+            cursor.next_start = buffer[n - 1] + 1;
+        }
+        n
     }
 
     /// Copies the runs of consecutive values that are >= `start`, in ascending order.
@@ -256,8 +311,9 @@ impl RoaringBitmap32 {
     /// `start` set to one past the last copied `max`, stopping once that value is `u32::MAX`;
     /// because runs are maximal, this never splits a run. The runs match what CRoaring's
     /// `roaring_uint32_iterator_read_ranges` returns from an iterator positioned at `start`.
+    #[inline]
     pub fn CopyRunsFrom(&self, start: u32, mins: &mut [u32], maxes: &mut [u32]) -> usize {
-        let mut iter = self.inner.range(start..);
+        let mut iter = if start == 0 { self.inner.iter() } else { self.inner.range(start..) };
         let mut count = 0;
         // Fills one (min, max) slot pair per run until either buffer is full or no runs remain.
         for (min, max) in mins.iter_mut().zip(maxes.iter_mut()) {
@@ -331,6 +387,7 @@ impl core::ops::SubAssign<&RoaringBitmap32> for RoaringBitmap32 {
 
 impl core::ops::BitAnd<&RoaringBitmap32> for &RoaringBitmap32 {
     type Output = RoaringBitmap32;
+    #[inline]
     fn bitand(self, rhs: &RoaringBitmap32) -> RoaringBitmap32 {
         RoaringBitmap32 { inner: &self.inner & &rhs.inner }
     }
