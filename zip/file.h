@@ -80,7 +80,6 @@ enum class CompressionMethod : int32_t {
   kStored,
   kDeflated,
   kBzip2,
-  kZstd,
   kLzma,
   kXz,
 };
