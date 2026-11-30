@@ -347,9 +347,6 @@ impl<'a> Default for XmlEvent<'a> {
     }
 }
 
-// A `ResultXmlEvent` that represents a Crubit-understandable `Result<XmlEvent>`.
-// NOTE: b/367916605 - Change once Result is supported by Crubit.
-
 impl<'a> XmlEvent<'a> {
     pub fn event_type(self: &XmlEvent<'a>) -> EventType {
         match &self.event {
@@ -487,9 +484,6 @@ pub struct Span {
     pub begin: usize,
     pub end: usize,
 }
-
-// A `ResultRange` that represents a Crubit-understandable `Result<Range>`.
-// NOTE: b/367916605 - Change once Result is supported by Crubit.
 
 #[derive(Debug, Default, PartialEq)]
 pub struct ResolvedName {
