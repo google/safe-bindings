@@ -5,7 +5,6 @@
 #include <optional>
 #include <utility>
 
-#include "crubit/rust.h"
 #include "crubit_helpers/string_conversions.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -14,12 +13,14 @@
 #include "absl/types/span.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/unit.h"
+#include "support/rs_std/vec.h"
+#include "crubit/rust.h"
 
 namespace security::deflate {
 
 using ::security::crubit_helpers::StringViewFromVecU8;
 
-VecU8Wrapper::VecU8Wrapper(rust::vec_u8::VecU8 vec_u8)
+VecU8Wrapper::VecU8Wrapper(rs::Vec<uint8_t> vec_u8)
     : vec_u8_(std::move(vec_u8)) {}
 
 absl::string_view VecU8Wrapper::as_string_view() const& {
@@ -30,11 +31,11 @@ absl::Cord VecU8Wrapper::as_cord() && {
   absl::string_view view = as_string_view();
 
   // The `Cord` uses a view to the heap-allocated data managed by
-  // `vec_u8_`, to avoid a copy. At the same point, the `VecU8` is
+  // `vec_u8_`, to avoid a copy. At the same point, the `rs::Vec<uint8_t>` is
   // moved to the storage associated with the releaser lambda. The
   // heap-allocated data stays at the same place, so the view remains
   // valid. First during the destruction of the `Cord` is the
-  // releaser lambda executed and the `VecU8` including the
+  // releaser lambda executed and the `rs::Vec<uint8_t>` including the
   // heap-allocated storage is freed.
   return absl::MakeCordFromExternal(view, [b = std::move(vec_u8_)] {});
 }
@@ -88,8 +89,8 @@ std::optional<GzHeader> GzDecoderImpl<RustDecoder>::header() const {
 
 template <typename RustDecoder>
 absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::read_to_end() {
-  rs_std::Result<rust::vec_u8::VecU8, rust::vec_u8::VecU8>
-      result_vec_u8 = decoder_.read_to_end();
+  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+      decoder_.read_to_end();
   if (!result_vec_u8.has_value()) {
     // Potential errors from flate2 crate
     // - Invalid gzip header or invalid checksum. Error locations:
@@ -106,7 +107,7 @@ absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::read_to_end() {
 template <typename RustDecoder>
 absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::read_to_end(
     size_t max_size) {
-  rs_std::Result<rust::vec_u8::VecU8, rust::read::BoundedReadError>
+  rs_std::Result<rs::Vec<uint8_t>, rust::read::BoundedReadError>
       result_vec_u8 = decoder_.read_to_end_bounded(max_size);
   if (!result_vec_u8.has_value()) {
     rust::read::BoundedReadError err = std::move(result_vec_u8).err();
@@ -131,8 +132,8 @@ GzEncoder GzEncoder::create(absl::string_view data, Compression level) {
 }
 
 absl::StatusOr<VecU8Wrapper> GzEncoder::read_to_end() {
-  rs_std::Result<rust::vec_u8::VecU8, rust::vec_u8::VecU8>
-      result_vec_u8 = encoder_.read_to_end();
+  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+      encoder_.read_to_end();
   if (!result_vec_u8.has_value()) {
     // Potential errors only include system errors when reading from the
     // underlying string_view.
@@ -166,7 +167,7 @@ std::optional<GzHeader> GzDecoderImpl<RustDecoder>::header() const {
 
 template <typename RustDecoder>
 absl::Status GzDecoderImpl<RustDecoder>::write_all(absl::string_view data) {
-  rs_std::Result<rs_std::unit_t, rust::vec_u8::VecU8> result_unit =
+  rs_std::Result<rs_std::unit_t, rs::Vec<uint8_t>> result_unit =
       decoder_.write_all(absl::Span<const uint8_t>(
           reinterpret_cast<const uint8_t*>(data.data()), data.size()));
   if (!result_unit.has_value()) {
@@ -184,8 +185,8 @@ absl::Status GzDecoderImpl<RustDecoder>::write_all(absl::string_view data) {
 
 template <typename RustDecoder>
 absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::finish() && {
-  rs_std::Result<rust::vec_u8::VecU8, rust::vec_u8::VecU8>
-      result_vec_u8 = std::move(decoder_).finish();
+  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+      std::move(decoder_).finish();
   if (!result_vec_u8.has_value()) {
     // Potential errors from flate2 crate
     // - Invalid checksum. Error locations:
@@ -204,7 +205,7 @@ GzEncoder GzEncoder::create(Compression level) {
 }
 
 absl::Status GzEncoder::write_all(absl::string_view data) {
-  rs_std::Result<rs_std::unit_t, rust::vec_u8::VecU8> result_unit =
+  rs_std::Result<rs_std::unit_t, rs::Vec<uint8_t>> result_unit =
       encoder_.write_all(absl::Span<const uint8_t>(
           reinterpret_cast<const uint8_t*>(data.data()), data.size()));
   if (!result_unit.has_value()) {
@@ -219,8 +220,8 @@ absl::Status GzEncoder::write_all(absl::string_view data) {
 }
 
 absl::StatusOr<VecU8Wrapper> GzEncoder::finish() && {
-  rs_std::Result<rust::vec_u8::VecU8, rust::vec_u8::VecU8>
-      result_vec_u8 = std::move(encoder_).finish();
+  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+      std::move(encoder_).finish();
   if (!result_vec_u8.has_value()) {
     // Potential errors only include system errors when using the
     // internal Rust writer.

@@ -19,6 +19,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "support/rs_std/vec.h"
 #include "converters.h"
 #include "file.h"
 #include "reader.h"
@@ -61,7 +62,7 @@ absl::StatusOr<uintptr_t> GetLengthImpl(const RustArchive& archive) {
 template <typename RustArchive>
 absl::StatusOr<std::string> GetCommentImpl(const RustArchive& archive) {
   ABSL_RETURN_IF_ERROR(CheckArchiveOpen(archive));
-  rust::VecU8 comment_vec = archive.get_comment();
+  rs::Vec<uint8_t> comment_vec = archive.get_comment();
   return std::string(
       security::crubit_helpers::StringViewFromVecU8(comment_vec));
 }
@@ -200,8 +201,8 @@ absl::StatusOr<BufferedZipArchive> BufferedZipArchive::NewFromData(
     absl::string_view data) {
   ABSL_ASSIGN_OR_RETURN(
       rust::BufferedZipArchive archive,
-      FromRustBufferedZipArchive(rust::BufferedZipArchive::new_from_data(
-          rust::VecU8::copy_from_slice(ToByteSpan(data)))));
+      FromRustBufferedZipArchive(
+          rust::BufferedZipArchive::new_from_data(ToByteSpan(data))));
   return BufferedZipArchive(std::move(archive));
 }
 
@@ -437,11 +438,10 @@ bool ZipArchive::IsNone() const {
 
 absl::StatusOr<BufferedZipStreamReader> BufferedZipStreamReader::NewFromData(
     absl::string_view data) {
-  ABSL_ASSIGN_OR_RETURN(
-      rust::BufferedZipStreamReader reader,
-      FromRustBufferedZipStreamReader(
-          rust::BufferedZipStreamReader::new_from_data(
-              rust::VecU8::copy_from_slice(ToByteSpan(data)))));
+  ABSL_ASSIGN_OR_RETURN(rust::BufferedZipStreamReader reader,
+                        FromRustBufferedZipStreamReader(
+                            rust::BufferedZipStreamReader::new_from_data(
+                                ToByteSpan(data))));
   return BufferedZipStreamReader(std::move(reader));
 }
 

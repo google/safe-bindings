@@ -2,7 +2,7 @@
 // BufferedZipArchive and FsZipArchive manually.
 
 use crate::callback_reader::CallbackReader;
-use crate::{BufferedZipFile, CallbackZipFile, FsZipFile, VecU8, ZipEntryMetadata, ZipError};
+use crate::{BufferedZipFile, CallbackZipFile, FsZipFile, ZipEntryMetadata, ZipError};
 use std::fmt::{Debug, Formatter};
 use std::fs::File;
 use std::io::{Cursor, IoSliceMut, Read, Seek, SeekFrom};
@@ -40,8 +40,8 @@ impl CentralDirectory {
 
     /// Returns the archive comment, or an empty vector if the archive is not
     /// open.
-    fn comment(&self) -> VecU8 {
-        VecU8::copy_from_slice(&self.comment)
+    fn comment(&self) -> Vec<u8> {
+        self.comment.clone()
     }
 
     /// Returns what the central directory records about the entry at `index`.
@@ -208,7 +208,7 @@ impl BufferedZipArchive {
     /// Creates a new `BufferedZipArchive` from data.
     ///
     /// Returns an error if `data` is not a valid or supported zip archive.
-    pub fn new_from_data(data: VecU8) -> Result<BufferedZipArchive, ZipError> {
+    pub fn new_from_data(data: &[u8]) -> Result<BufferedZipArchive, ZipError> {
         let mut archive = Self::default();
         archive.open(data)?;
         Ok(archive)
@@ -218,11 +218,11 @@ impl BufferedZipArchive {
     ///
     /// Returns an error if the archive is already open or if `data` is not a
     /// valid or supported zip archive.
-    fn open(&mut self, data: VecU8) -> Result<(), ZipError> {
+    fn open(&mut self, data: &[u8]) -> Result<(), ZipError> {
         if self.reader.is_some() {
             return Err(ZipError::failed_precondition("Zip archive is already open"));
         }
-        let cursor = Cursor::new(data.into_vec());
+        let cursor = Cursor::new(data.to_vec());
         let reader = WrappedZipArchive::new(cursor)
             .map_err(|e| ZipError::from_zip_error(e).with_context("Failed to open zip buffer"))?;
         self.central_directory = CentralDirectory::new(&reader);
@@ -245,7 +245,7 @@ impl BufferedZipArchive {
 
     /// Returns the comment of the zip archive.
     #[must_use]
-    pub fn get_comment(&self) -> VecU8 {
+    pub fn get_comment(&self) -> Vec<u8> {
         self.central_directory.comment()
     }
 
@@ -428,7 +428,7 @@ impl FsZipArchive {
 
     /// Returns the comment of the zip archive.
     #[must_use]
-    pub fn get_comment(&self) -> VecU8 {
+    pub fn get_comment(&self) -> Vec<u8> {
         self.central_directory.comment()
     }
 
@@ -704,7 +704,7 @@ impl CallbackZipArchive {
     ///
     /// The result is only valid if `is_none()` returns false.
     #[must_use]
-    pub fn get_comment(&self) -> VecU8 {
+    pub fn get_comment(&self) -> Vec<u8> {
         self.central_directory.comment()
     }
 
@@ -836,9 +836,9 @@ impl BufferedZipStreamReader {
     }
 
     /// Creates a new `BufferedZipStreamReader` from data.
-    pub fn new_from_data(data: VecU8) -> Result<Self, ZipError> {
+    pub fn new_from_data(data: &[u8]) -> Result<Self, ZipError> {
         Ok(Self {
-            reader: Some(Box::new(Cursor::new(data.into_vec()))),
+            reader: Some(Box::new(Cursor::new(data.to_vec()))),
             finished: false,
             poisoned: false,
         })
@@ -987,13 +987,13 @@ mod tests {
     use std::io::Write;
     use std::sync::LazyLock;
 
-    fn create_test_zip() -> VecU8 {
-        let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+    fn create_test_zip() -> Vec<u8> {
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         let options = ZipWriterFileOptions::new().compression_method(CompressionMethod::Stored);
         writer.start_file(b"hello.txt", options).unwrap();
-        writer.write_data(VecU8::from(b"Hello, world!".to_vec())).unwrap();
+        writer.write_data(b"Hello, world!").unwrap();
         writer.start_file(b"second.txt", options).unwrap();
-        writer.write_data(VecU8::from(b"Second file content".to_vec())).unwrap();
+        writer.write_data(b"Second file content").unwrap();
         writer.finish().unwrap()
     }
 
@@ -1174,11 +1174,11 @@ mod tests {
     /// when a read at the central directory goes wrong. Returns the archive
     /// and the offset of its central directory.
     fn create_zip_longer_than_a_search_window() -> (Vec<u8>, u64) {
-        let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         let options = ZipWriterFileOptions::new().compression_method(CompressionMethod::Stored);
         writer.start_file(b"filler.bin", options).unwrap();
-        writer.write_data(VecU8::from(vec![0u8; 4096])).unwrap();
-        let data = writer.finish().unwrap().as_slice().to_vec();
+        writer.write_data(&vec![0u8; 4096]).unwrap();
+        let data = writer.finish().unwrap();
         let central_directory = data.windows(4).position(|w| w == b"PK\x01\x02").unwrap() as u64;
         (data, central_directory)
     }
@@ -1306,9 +1306,7 @@ mod tests {
 
     #[gtest]
     fn test_callback_archive_rejects_data_in_front_of_an_archive_without_entries() {
-        let empty =
-            BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap().finish().unwrap();
-        let empty = empty.as_slice().to_vec();
+        let empty = BufferedZipWriter::new_from_data(&[], false).unwrap().finish().unwrap();
         let archive = CallbackZipArchive::new_from_callbacks(
             bytes_read_at,
             bytes_size,
@@ -1447,8 +1445,7 @@ mod tests {
     #[gtest]
     fn test_entry_offsets_delimit_the_stored_bytes() {
         let zip_data = create_test_zip();
-        let raw = zip_data.as_slice().to_vec();
-        let mut archive = BufferedZipArchive::new_from_data(zip_data).unwrap();
+        let mut archive = BufferedZipArchive::new_from_data(&zip_data).unwrap();
         let file = archive.get_file_by_index(0).unwrap();
 
         let header_start = file.get_header_start();
@@ -1462,13 +1459,13 @@ mod tests {
         // The entry is Stored, so the raw bytes in that range are the contents.
         let begin = data_start as usize;
         let end = begin + compressed_size as usize;
-        expect_eq!(&raw[begin..end], b"Hello, world!");
+        expect_eq!(&zip_data[begin..end], b"Hello, world!");
     }
 
     #[gtest]
     fn test_stream_entries_report_unknown_data_start() {
         let zip_data = create_test_zip();
-        let mut reader = BufferedZipStreamReader::new_from_data(zip_data).unwrap();
+        let mut reader = BufferedZipStreamReader::new_from_data(&zip_data).unwrap();
         let file = reader.read_next_file().unwrap();
 
         // Stream readers never learn where the entry lives in the archive.
@@ -1481,7 +1478,7 @@ mod tests {
 
     #[gtest]
     fn test_zero_length_read_mid_entry_is_not_the_end_of_the_entry() {
-        let mut archive = BufferedZipArchive::new_from_data(create_test_zip()).unwrap();
+        let mut archive = BufferedZipArchive::new_from_data(&create_test_zip()).unwrap();
         let mut file = archive.get_file_by_index(0).unwrap();
 
         let mut head = [0u8; 5];
@@ -1497,7 +1494,7 @@ mod tests {
     #[gtest]
     fn test_get_entry_metadata_lists_the_central_directory() {
         let zip_data = create_test_zip();
-        let archive = BufferedZipArchive::new_from_data(zip_data).unwrap();
+        let archive = BufferedZipArchive::new_from_data(&zip_data).unwrap();
 
         let first = archive.get_entry_metadata(0).unwrap();
         expect_false!(first.is_none());
@@ -1537,7 +1534,7 @@ mod tests {
     #[gtest]
     fn test_buffered_stream_reader_read_all_files() {
         let zip_data = create_test_zip();
-        let mut reader = BufferedZipStreamReader::new_from_data(zip_data).unwrap();
+        let mut reader = BufferedZipStreamReader::new_from_data(&zip_data).unwrap();
         expect_false!(reader.is_none());
         expect_false!(reader.is_finished());
 
@@ -1574,7 +1571,7 @@ mod tests {
     #[gtest]
     fn test_buffered_stream_reader_chunked_read() {
         let zip_data = create_test_zip();
-        let mut reader = BufferedZipStreamReader::new_from_data(zip_data).unwrap();
+        let mut reader = BufferedZipStreamReader::new_from_data(&zip_data).unwrap();
         let mut file = reader.read_next_file().unwrap();
         expect_false!(file.is_none());
 
@@ -1592,7 +1589,7 @@ mod tests {
     #[gtest]
     fn test_buffered_stream_reader_with_compressed_size() {
         let zip_data = create_test_zip();
-        let mut reader = BufferedZipStreamReader::new_from_data(zip_data).unwrap();
+        let mut reader = BufferedZipStreamReader::new_from_data(&zip_data).unwrap();
         // File 1 is uncompressed "Hello, world!" which is 13 bytes stored
         let mut file = reader.read_next_file_with_compressed_size(13).unwrap();
         expect_false!(file.is_none());
@@ -1602,8 +1599,7 @@ mod tests {
 
     #[gtest]
     fn test_buffered_stream_reader_invalid_data() {
-        let mut reader =
-            BufferedZipStreamReader::new_from_data(VecU8::from(b"not a zip".to_vec())).unwrap();
+        let mut reader = BufferedZipStreamReader::new_from_data(b"not a zip").unwrap();
         let res = reader.read_next_file();
         // A bad local file header signature maps to InvalidArchive.
         let code = res.err().map(|e| e.code);
@@ -1618,20 +1614,20 @@ mod tests {
     fn create_zip_with_rejected_first_entry() -> Vec<u8> {
         let options = ZipWriterFileOptions::new().compression_method(CompressionMethod::Stored);
 
-        let mut inner = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut inner = BufferedZipWriter::new_from_data(&[], false).unwrap();
         inner.start_file(b"smuggled.txt", options).unwrap();
-        inner.write_data(VecU8::from(b"smuggled".to_vec())).unwrap();
-        let inner = inner.finish().unwrap().into_vec();
+        inner.write_data(b"smuggled").unwrap();
+        let inner = inner.finish().unwrap();
         let cd_pos = inner.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         let smuggled_entry = &inner[..cd_pos];
         assert!(smuggled_entry.starts_with(b"PK\x03\x04"));
 
-        let mut outer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut outer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         outer.start_file(b"first.bin", options).unwrap();
-        outer.write_data(VecU8::copy_from_slice(smuggled_entry)).unwrap();
+        outer.write_data(smuggled_entry).unwrap();
         outer.start_file(b"second.txt", options).unwrap();
-        outer.write_data(VecU8::from(b"second".to_vec())).unwrap();
-        let mut outer = outer.finish().unwrap().into_vec();
+        outer.write_data(b"second").unwrap();
+        let mut outer = outer.finish().unwrap();
         // Local header general purpose flags are at offset 6..8.
         assert_eq!(&outer[..4], b"PK\x03\x04");
         outer[6] = 0x01;
@@ -1642,7 +1638,7 @@ mod tests {
     #[gtest]
     fn test_stream_reader_is_poisoned_after_read_error() {
         let zip_data = create_zip_with_rejected_first_entry();
-        let mut reader = BufferedZipStreamReader::new_from_data(VecU8::from(zip_data)).unwrap();
+        let mut reader = BufferedZipStreamReader::new_from_data(&zip_data).unwrap();
 
         // Entry 0 is encrypted -> FailedPrecondition, after which zip-rs has
         // left the stream at the start of entry 0's payload.
@@ -1738,15 +1734,15 @@ mod tests {
     fn test_archive_get_file_by_index_propagates_zip_error() {
         let zip_data = create_test_zip();
 
-        let mut archive = BufferedZipArchive::new_from_data(zip_data.clone()).unwrap();
+        let mut archive = BufferedZipArchive::new_from_data(&zip_data).unwrap();
         expect_eq!(
             archive.get_file_by_index(99).err().map(|e| e.code),
             Some(ZipErrorCode::OutOfRange)
         );
 
-        let mut corrupt = zip_data.into_vec();
+        let mut corrupt = zip_data;
         corrupt[..4].copy_from_slice(b"XXXX");
-        let mut corrupt_archive = BufferedZipArchive::new_from_data(VecU8::from(corrupt)).unwrap();
+        let mut corrupt_archive = BufferedZipArchive::new_from_data(&corrupt).unwrap();
         expect_eq!(
             corrupt_archive.get_file_by_index(0).err().map(|e| e.code),
             Some(ZipErrorCode::InvalidArgument)

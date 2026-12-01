@@ -13,16 +13,17 @@
 #include "absl/types/span.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/unit.h"
+#include "support/rs_std/vec.h"
 #include "crubit/rust.h"
 
 namespace security::zip {
 
-// A wrapper around rust::VecU8 that provides an interface to view the
+// A wrapper around rs::Vec<uint8_t> that provides an interface to view the
 // underlying data as an absl::string_view.
 class RustVecU8Wrapper {
  public:
   RustVecU8Wrapper() = default;
-  explicit RustVecU8Wrapper(rust::VecU8 vec_u8)
+  explicit RustVecU8Wrapper(rs::Vec<uint8_t> vec_u8)
       : vec_u8_(std::move(vec_u8)) {}
 
   // Returns a non-owning string_view over the underlying byte buffer.
@@ -79,7 +80,7 @@ class RustVecU8Wrapper {
   [[nodiscard]] bool empty() const { return AsStringView().empty(); }
 
  private:
-  rust::VecU8 vec_u8_;
+  rs::Vec<uint8_t> vec_u8_;
 };
 
 // Returns a non-owning byte span viewing the same bytes as `s`.
@@ -96,7 +97,7 @@ class RustVecU8Wrapper {
 }
 
 absl::StatusOr<RustVecU8Wrapper> FromRustResultVecU8(
-    rs_std::Result<rust::VecU8, rust::ZipError> result_vec_u8);
+    rs_std::Result<rs::Vec<uint8_t>, rust::ZipError> result_vec_u8);
 absl::Status FromRustResultUnit(
     rs_std::Result<rs_std::unit_t, rust::ZipError> result_unit);
 // Converts a byte count, as returned by the reads that write into a buffer the

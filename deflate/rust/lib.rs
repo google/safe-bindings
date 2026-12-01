@@ -5,7 +5,6 @@
 //! WARNING: This crate should never be used from Rust, instead use flate2 directly.
 
 mod gz;
-pub mod vec_u8;
 
 // Re-export original types from flate2 without wrapper.
 pub use flate2::Compression;

@@ -9,6 +9,7 @@
 #include "absl/status/statusor.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/unit.h"
+#include "support/rs_std/vec.h"
 #include "reader_status.h"
 #include "crubit/rust.h"
 
@@ -16,7 +17,7 @@ namespace security::zip {
 
 namespace {
 
-std::string FromRustVecU8(const rust::VecU8& vec) {
+std::string FromRustVecU8(const rs::Vec<uint8_t>& vec) {
   return std::string(security::crubit_helpers::StringViewFromVecU8(vec));
 }
 
@@ -68,7 +69,7 @@ absl::StatusOr<T> FromRustResult(
 }  // namespace
 
 absl::StatusOr<RustVecU8Wrapper> FromRustResultVecU8(
-    rs_std::Result<rust::VecU8, rust::ZipError> result_vec_u8) {
+    rs_std::Result<rs::Vec<uint8_t>, rust::ZipError> result_vec_u8) {
   if (!result_vec_u8.has_value()) {
     return ZipErrorToStatus(std::move(result_vec_u8).err());
   }

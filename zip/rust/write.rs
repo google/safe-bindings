@@ -2,7 +2,7 @@
 // FsZipWriter, BufferedZipStreamWriter and FsZipStreamWriter are implemented
 // manually.
 
-use crate::{BufferedZipFile, CallbackZipFile, FsZipFile, VecU8, ZipError};
+use crate::{BufferedZipFile, CallbackZipFile, FsZipFile, ZipError};
 use std::fmt::{Debug, Formatter};
 use std::fs::{File, OpenOptions};
 use std::io::{copy, BufWriter, Cursor, Read, Seek, Write};
@@ -197,19 +197,19 @@ impl BufferedZipWriter {
         Self::default()
     }
 
-    /// Creates a new `BufferedZipWriter` from a byte vector.
-    pub fn new_from_data(data: VecU8, append: bool) -> Result<BufferedZipWriter, ZipError> {
+    /// Creates a new `BufferedZipWriter` from a byte slice.
+    pub fn new_from_data(data: &[u8], append: bool) -> Result<BufferedZipWriter, ZipError> {
         let mut writer = Self::default();
         writer.open(data, append)?;
         Ok(writer)
     }
 
-    /// Opens a zip archive from a byte vector.
-    fn open(&mut self, data: VecU8, append: bool) -> Result<(), ZipError> {
+    /// Opens a zip archive from a byte slice.
+    fn open(&mut self, data: &[u8], append: bool) -> Result<(), ZipError> {
         if self.writer.is_some() {
             return Err(ZipError::failed_precondition("Zip writer is already open"));
         }
-        let cursor = Cursor::new(data.into_vec());
+        let cursor = Cursor::new(data.to_vec());
         let writer = if append {
             WrappedZipWriter::new_append(cursor).map_err(|e| {
                 ZipError::from_zip_error(e).with_context("Failed to open zip buffer")
@@ -229,8 +229,8 @@ impl BufferedZipWriter {
     }
 
     /// Finishes writing the zip archive and returns the buffered data.
-    pub fn finish(&mut self) -> Result<VecU8, ZipError> {
-        finish_impl(&mut self.writer).map(|cursor| cursor.into_inner().into())
+    pub fn finish(&mut self) -> Result<Vec<u8>, ZipError> {
+        finish_impl(&mut self.writer).map(|cursor| cursor.into_inner())
     }
 
     /// Creates a new file in the zip archive and starts writing to it.
@@ -252,7 +252,7 @@ impl BufferedZipWriter {
     }
 
     /// Writes data to the current file in the zip archive.
-    pub fn write_data(&mut self, data: VecU8) -> Result<(), ZipError> {
+    pub fn write_data(&mut self, data: &[u8]) -> Result<(), ZipError> {
         write_data_impl(&mut self.writer, data)
     }
 
@@ -390,7 +390,7 @@ impl FsZipWriter {
     }
 
     /// Writes data to the current file in the zip archive.
-    pub fn write_data(&mut self, data: VecU8) -> Result<(), ZipError> {
+    pub fn write_data(&mut self, data: &[u8]) -> Result<(), ZipError> {
         write_data_impl(&mut self.writer, data)
     }
 
@@ -485,12 +485,12 @@ fn check_writing_file<W: Write + Seek>(writer: &WrappedZipWriter<W>) -> Result<(
 
 fn write_data_impl<W: Write + Seek>(
     writer: &mut Option<Box<WrappedZipWriter<W>>>,
-    data: VecU8,
+    data: &[u8],
 ) -> Result<(), ZipError> {
     let writer =
         writer.as_deref_mut().ok_or_else(|| ZipError::failed_precondition("writer is not open"))?;
     check_writing_file(writer)?;
-    writer.write_all(data.as_slice()).map_err(ZipError::from_io_error)
+    writer.write_all(data).map_err(ZipError::from_io_error)
 }
 
 fn do_copy_impl<W: Write + Seek, R: Read>(
@@ -631,9 +631,8 @@ impl BufferedZipStreamWriter {
     }
 
     /// Finishes writing the zip archive and returns the buffered data.
-    pub fn finish(&mut self) -> Result<VecU8, ZipError> {
-        finish_impl(&mut self.writer)
-            .map(|stream_writer| stream_writer.into_inner().into_inner().into())
+    pub fn finish(&mut self) -> Result<Vec<u8>, ZipError> {
+        finish_impl(&mut self.writer).map(|stream_writer| stream_writer.into_inner().into_inner())
     }
 
     /// Creates a new file in the zip archive and starts writing to it.
@@ -655,7 +654,7 @@ impl BufferedZipStreamWriter {
     }
 
     /// Writes data to the current file in the zip archive.
-    pub fn write_data(&mut self, data: VecU8) -> Result<(), ZipError> {
+    pub fn write_data(&mut self, data: &[u8]) -> Result<(), ZipError> {
         write_data_impl(&mut self.writer, data)
     }
 
@@ -793,7 +792,7 @@ impl FsZipStreamWriter {
     }
 
     /// Writes data to the current file in the zip archive.
-    pub fn write_data(&mut self, data: VecU8) -> Result<(), ZipError> {
+    pub fn write_data(&mut self, data: &[u8]) -> Result<(), ZipError> {
         write_data_impl(&mut self.writer, data)
     }
 
@@ -850,7 +849,7 @@ mod tests {
 
         let options = ZipWriterFileOptions::new().compression_method(CompressionMethod::Deflated);
         writer.start_file(b"test.txt", options).unwrap();
-        writer.write_data(VecU8::from(b"stream writer data".to_vec())).unwrap();
+        writer.write_data(b"stream writer data").unwrap();
         writer.add_directory(b"mydir", options).unwrap();
         // Comments need a seek on finish, which a stream writer cannot do.
         let err = writer.set_comment(b"archive comment").unwrap_err();
@@ -861,7 +860,7 @@ mod tests {
         expect_false!(zip_bytes.is_empty());
 
         // Verify that ZipArchive can read this streaming-written zip archive
-        let mut archive = BufferedZipArchive::new_from_data(zip_bytes).unwrap();
+        let mut archive = BufferedZipArchive::new_from_data(&zip_bytes).unwrap();
         expect_eq!(archive.get_length(), 2);
         expect_true!(archive.get_comment().is_empty());
 
@@ -880,22 +879,22 @@ mod tests {
 
     #[gtest]
     fn test_regular_writer_is_seek_possible_and_set_comment() {
-        let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         expect_true!(writer.is_seek_possible());
         let options = ZipWriterFileOptions::new();
         writer.start_file(b"b.txt", options).unwrap();
-        writer.write_data(VecU8::from(b"data".to_vec())).unwrap();
+        writer.write_data(b"data").unwrap();
         writer.set_comment(b"comment on regular writer").unwrap();
         writer.flush().unwrap();
         let zip_bytes = writer.finish().unwrap();
 
-        let archive = BufferedZipArchive::new_from_data(zip_bytes).unwrap();
+        let archive = BufferedZipArchive::new_from_data(&zip_bytes).unwrap();
         expect_eq!(archive.get_comment().as_slice(), b"comment on regular writer");
     }
 
     #[gtest]
     fn test_regular_writer_rejects_overlong_comment_without_truncating() {
-        let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         writer.set_comment(b"kept").unwrap();
         // One byte over the u16 limit: rejected up front, previous comment kept.
         let too_long = vec![b'x'; u16::MAX as usize + 1];
@@ -903,7 +902,7 @@ mod tests {
         expect_eq!(err.code, ZipErrorCode::InvalidArgument);
         let zip_bytes = writer.finish().unwrap();
 
-        let archive = BufferedZipArchive::new_from_data(zip_bytes).unwrap();
+        let archive = BufferedZipArchive::new_from_data(&zip_bytes).unwrap();
         expect_eq!(archive.get_comment().as_slice(), b"kept");
     }
 
@@ -941,7 +940,7 @@ mod tests {
     // (FailedPrecondition); see `TryFrom<&ZipWriterFileOptions>`.
     #[gtest]
     fn test_out_of_range_compression_levels_are_invalid_argument() {
-        let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         let rejected = [
             (CompressionMethod::Deflated, 0),
             (CompressionMethod::Deflated, 10),
@@ -985,15 +984,15 @@ mod tests {
         ];
         let payload: Vec<u8> = (0..4096).flat_map(|i: u32| i.to_le_bytes()).collect();
         for (method, level) in accepted {
-            let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+            let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
             let options =
                 ZipWriterFileOptions::new().compression_method(method).compression_level(level);
             writer.start_file(b"file.bin", options).unwrap();
-            writer.write_data(VecU8::from(payload.clone())).unwrap();
+            writer.write_data(&payload).unwrap();
             writer.add_directory(b"dir/", options).unwrap();
             let zip_bytes = writer.finish().unwrap();
 
-            let mut archive = BufferedZipArchive::new_from_data(zip_bytes).unwrap();
+            let mut archive = BufferedZipArchive::new_from_data(&zip_bytes).unwrap();
             expect_eq!(archive.get_length(), 2);
             let mut file = archive.get_file_by_index(0).unwrap();
             expect_eq!(file.get_compression_method(), method, "{:?} level {}", method, level);
@@ -1056,7 +1055,7 @@ mod tests {
         );
 
         // Unsupported compression method variant returns InvalidArgument instead of panicking.
-        let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         let bad_opts =
             ZipWriterFileOptions::new().compression_method(CompressionMethod::Unsupported);
         expect_eq!(
@@ -1128,12 +1127,12 @@ mod tests {
 
     // Builds an archive with a 0-byte entry (index 0) and a non-empty one
     // (index 1) for the "no open entry" tests below.
-    fn build_empty_and_full_entry_archive() -> VecU8 {
-        let mut writer = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+    fn build_empty_and_full_entry_archive() -> Vec<u8> {
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
         let options = ZipWriterFileOptions::new();
         writer.start_file(b"empty.txt", options).unwrap();
         writer.start_file(b"full.txt", options).unwrap();
-        writer.write_data(VecU8::from(b"full content".to_vec())).unwrap();
+        writer.write_data(b"full content").unwrap();
         writer.finish().unwrap()
     }
 
@@ -1146,14 +1145,8 @@ mod tests {
         ($writer:expr, $source:expr, $empty_file:expr, $missing_file:expr) => {{
             let options = ZipWriterFileOptions::new();
             // Before any start_file.
-            expect_eq!(
-                $writer.write_data(VecU8::default()).unwrap_err().code,
-                ZipErrorCode::Internal
-            );
-            expect_eq!(
-                $writer.write_data(VecU8::from(b"data".to_vec())).unwrap_err().code,
-                ZipErrorCode::Internal
-            );
+            expect_eq!($writer.write_data(&[]).unwrap_err().code, ZipErrorCode::Internal);
+            expect_eq!($writer.write_data(b"data").unwrap_err().code, ZipErrorCode::Internal);
             {
                 let mut empty_entry = $source.get_file_by_index(0).unwrap();
                 expect_eq!(
@@ -1186,13 +1179,10 @@ mod tests {
             );
             // Right after add_directory.
             $writer.add_directory(b"d/", options).unwrap();
-            expect_eq!(
-                $writer.write_data(VecU8::default()).unwrap_err().code,
-                ZipErrorCode::Internal
-            );
+            expect_eq!($writer.write_data(&[]).unwrap_err().code, ZipErrorCode::Internal);
             // With an entry open the same calls succeed.
             $writer.start_file(b"f.txt", options).unwrap();
-            $writer.write_data(VecU8::default()).unwrap();
+            $writer.write_data(&[]).unwrap();
             $writer.write_file_content($empty_file).unwrap();
             {
                 let mut full_entry = $source.get_file_by_index(1).unwrap();
@@ -1214,16 +1204,16 @@ mod tests {
         let missing_file = base_dir.join("missing.bin");
         let missing_file = missing_file.to_str().unwrap().as_bytes();
         let mut source =
-            BufferedZipArchive::new_from_data(build_empty_and_full_entry_archive()).unwrap();
+            BufferedZipArchive::new_from_data(&build_empty_and_full_entry_archive()).unwrap();
 
-        let mut seekable = BufferedZipWriter::new_from_data(VecU8::default(), false).unwrap();
+        let mut seekable = BufferedZipWriter::new_from_data(&[], false).unwrap();
         expect_writes_without_open_entry_are_internal!(seekable, source, empty_file, missing_file);
         let seekable_bytes = seekable.finish().unwrap();
-        expect_eq!(BufferedZipArchive::new_from_data(seekable_bytes).unwrap().get_length(), 2);
+        expect_eq!(BufferedZipArchive::new_from_data(&seekable_bytes).unwrap().get_length(), 2);
 
         let mut stream = BufferedZipStreamWriter::new_stream();
         expect_writes_without_open_entry_are_internal!(stream, source, empty_file, missing_file);
         let stream_bytes = stream.finish().unwrap();
-        expect_eq!(BufferedZipArchive::new_from_data(stream_bytes).unwrap().get_length(), 2);
+        expect_eq!(BufferedZipArchive::new_from_data(&stream_bytes).unwrap().get_length(), 2);
     }
 }

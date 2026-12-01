@@ -3,7 +3,7 @@
 
 use crate::callback_reader::CallbackReader;
 use crate::read::FsReader;
-use crate::{write::CompressionMethod, VecU8, ZipError};
+use crate::{write::CompressionMethod, ZipError};
 use std::fmt::{Debug, Formatter};
 use std::io::{Cursor, Error, ErrorKind, Read};
 use std::vec::Vec;
@@ -122,7 +122,7 @@ impl<'a> BufferedZipFile<'a> {
 
     /// Returns the name of the file.
     /// The result is only valid if `is_none()` returns false.
-    pub fn get_file_name(&self) -> VecU8 {
+    pub fn get_file_name(&self) -> Vec<u8> {
         get_file_name_impl(&self.file)
     }
 
@@ -146,7 +146,7 @@ impl<'a> BufferedZipFile<'a> {
 
     /// Returns the comment of the file.
     /// The result is only valid if `is_none()` returns false.
-    pub fn get_comment(&self) -> VecU8 {
+    pub fn get_comment(&self) -> Vec<u8> {
         get_comment_impl(&self.file)
     }
 
@@ -188,7 +188,7 @@ impl<'a> BufferedZipFile<'a> {
 
     /// Returns the extra data of the file.
     /// The result is only valid if `is_none()` returns false.
-    pub fn get_extra_data(&self) -> VecU8 {
+    pub fn get_extra_data(&self) -> Vec<u8> {
         get_extra_data_impl(&self.file)
     }
 
@@ -224,7 +224,7 @@ impl<'a> BufferedZipFile<'a> {
     /// declared `uncompressed_size` unless it is an entry that `read_into`
     /// lists as unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn get_file_data(&mut self) -> Result<VecU8, ZipError> {
+    pub fn get_file_data(&mut self) -> Result<Vec<u8>, ZipError> {
         get_file_data_impl(&mut self.file)
     }
 
@@ -233,18 +233,18 @@ impl<'a> BufferedZipFile<'a> {
     /// `uncompressed_size` unless it is an entry that `read_into` lists as
     /// unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn get_file_data_with_max_size(&mut self, max_size: usize) -> Result<VecU8, ZipError> {
+    pub fn get_file_data_with_max_size(&mut self, max_size: usize) -> Result<Vec<u8>, ZipError> {
         get_file_data_with_max_size_impl(&mut self.file, max_size)
     }
 
     /// Reads up to `max_bytes` decompressed bytes from the file.
-    /// With `max_bytes > 0`, returns an empty `VecU8` only at EOF
-    /// (`read_bytes(0)` returns an empty `VecU8` without advancing the file).
+    /// With `max_bytes > 0`, returns an empty `Vec<u8>` only at EOF
+    /// (`read_bytes(0)` returns an empty `Vec<u8>` without advancing the file).
     /// The CRC-32 and the declared `uncompressed_size` are verified only by
     /// the read that observes the end of the entry, and not for the entries
     /// that `read_into` lists as unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn read_bytes(&mut self, max_bytes: usize) -> Result<VecU8, ZipError> {
+    pub fn read_bytes(&mut self, max_bytes: usize) -> Result<Vec<u8>, ZipError> {
         read_bytes_impl(&mut self.file, max_bytes)
     }
 
@@ -339,7 +339,7 @@ impl<'a> FsZipFile<'a> {
 
     /// Returns the name of the file.
     /// The result is only valid if `is_none()` returns false.
-    pub fn get_file_name(&self) -> VecU8 {
+    pub fn get_file_name(&self) -> Vec<u8> {
         get_file_name_impl(&self.file)
     }
 
@@ -363,7 +363,7 @@ impl<'a> FsZipFile<'a> {
 
     /// Returns the comment of the file.
     /// The result is only valid if `is_none()` returns false.
-    pub fn get_comment(&self) -> VecU8 {
+    pub fn get_comment(&self) -> Vec<u8> {
         get_comment_impl(&self.file)
     }
 
@@ -405,7 +405,7 @@ impl<'a> FsZipFile<'a> {
 
     /// Returns the extra data of the file.
     /// The result is only valid if `is_none()` returns false.
-    pub fn get_extra_data(&self) -> VecU8 {
+    pub fn get_extra_data(&self) -> Vec<u8> {
         get_extra_data_impl(&self.file)
     }
 
@@ -441,7 +441,7 @@ impl<'a> FsZipFile<'a> {
     /// declared `uncompressed_size` unless it is an entry that `read_into`
     /// lists as unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn get_file_data(&mut self) -> Result<VecU8, ZipError> {
+    pub fn get_file_data(&mut self) -> Result<Vec<u8>, ZipError> {
         get_file_data_impl(&mut self.file)
     }
 
@@ -450,18 +450,18 @@ impl<'a> FsZipFile<'a> {
     /// `uncompressed_size` unless it is an entry that `read_into` lists as
     /// unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn get_file_data_with_max_size(&mut self, max_size: usize) -> Result<VecU8, ZipError> {
+    pub fn get_file_data_with_max_size(&mut self, max_size: usize) -> Result<Vec<u8>, ZipError> {
         get_file_data_with_max_size_impl(&mut self.file, max_size)
     }
 
     /// Reads up to `max_bytes` decompressed bytes from the file.
-    /// With `max_bytes > 0`, returns an empty `VecU8` only at EOF
-    /// (`read_bytes(0)` returns an empty `VecU8` without advancing the file).
+    /// With `max_bytes > 0`, returns an empty `Vec<u8>` only at EOF
+    /// (`read_bytes(0)` returns an empty `Vec<u8>` without advancing the file).
     /// The CRC-32 and the declared `uncompressed_size` are verified only by
     /// the read that observes the end of the entry, and not for the entries
     /// that `read_into` lists as unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn read_bytes(&mut self, max_bytes: usize) -> Result<VecU8, ZipError> {
+    pub fn read_bytes(&mut self, max_bytes: usize) -> Result<Vec<u8>, ZipError> {
         read_bytes_impl(&mut self.file, max_bytes)
     }
 
@@ -559,7 +559,7 @@ impl<'a> CallbackZipFile<'a> {
     /// Returns the name of the file.
     /// The result is only valid if `is_none()` returns false.
     #[must_use]
-    pub fn get_file_name(&self) -> VecU8 {
+    pub fn get_file_name(&self) -> Vec<u8> {
         get_file_name_impl(&self.file)
     }
 
@@ -587,7 +587,7 @@ impl<'a> CallbackZipFile<'a> {
     /// Returns the comment of the file.
     /// The result is only valid if `is_none()` returns false.
     #[must_use]
-    pub fn get_comment(&self) -> VecU8 {
+    pub fn get_comment(&self) -> Vec<u8> {
         get_comment_impl(&self.file)
     }
 
@@ -636,7 +636,7 @@ impl<'a> CallbackZipFile<'a> {
     /// Returns the extra data of the file.
     /// The result is only valid if `is_none()` returns false.
     #[must_use]
-    pub fn get_extra_data(&self) -> VecU8 {
+    pub fn get_extra_data(&self) -> Vec<u8> {
         get_extra_data_impl(&self.file)
     }
 
@@ -669,7 +669,7 @@ impl<'a> CallbackZipFile<'a> {
     /// declared `uncompressed_size` unless it is an entry that `read_into`
     /// lists as unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn get_file_data(&mut self) -> Result<VecU8, ZipError> {
+    pub fn get_file_data(&mut self) -> Result<Vec<u8>, ZipError> {
         get_file_data_impl(&mut self.file)
     }
 
@@ -678,18 +678,18 @@ impl<'a> CallbackZipFile<'a> {
     /// `uncompressed_size` unless it is an entry that `read_into` lists as
     /// unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn get_file_data_with_max_size(&mut self, max_size: usize) -> Result<VecU8, ZipError> {
+    pub fn get_file_data_with_max_size(&mut self, max_size: usize) -> Result<Vec<u8>, ZipError> {
         get_file_data_with_max_size_impl(&mut self.file, max_size)
     }
 
     /// Reads up to `max_bytes` decompressed bytes from the file.
-    /// With `max_bytes > 0`, returns an empty `VecU8` only at EOF
-    /// (`read_bytes(0)` returns an empty `VecU8` without advancing the file).
+    /// With `max_bytes > 0`, returns an empty `Vec<u8>` only at EOF
+    /// (`read_bytes(0)` returns an empty `Vec<u8>` without advancing the file).
     /// The CRC-32 and the declared `uncompressed_size` are verified only by
     /// the read that observes the end of the entry, and not for the entries
     /// that `read_into` lists as unchecked.
     /// Returns an error if `is_none()` returns true.
-    pub fn read_bytes(&mut self, max_bytes: usize) -> Result<VecU8, ZipError> {
+    pub fn read_bytes(&mut self, max_bytes: usize) -> Result<Vec<u8>, ZipError> {
         read_bytes_impl(&mut self.file, max_bytes)
     }
 
@@ -750,13 +750,13 @@ fn read_impl<'a, R: Read>(
     }
 }
 
-fn get_file_name_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> VecU8 {
+fn get_file_name_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> Vec<u8> {
     match file.as_ref() {
         Some(entry) => match entry.file.name() {
-            Ok(name) => VecU8::from(name.as_ref()),
-            Err(_) => VecU8::copy_from_slice(entry.file.name_raw()),
+            Ok(name) => name.as_bytes().to_vec(),
+            Err(_) => entry.file.name_raw().to_vec(),
         },
-        None => VecU8::default(),
+        None => Vec::new(),
     }
 }
 
@@ -774,8 +774,8 @@ fn is_dir_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> bool {
     }
 }
 
-fn get_comment_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> VecU8 {
-    file.as_ref().map(|e| VecU8::from(e.file.comment())).unwrap_or_default()
+fn get_comment_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> Vec<u8> {
+    file.as_ref().map(|e| e.file.comment().as_bytes().to_vec()).unwrap_or_default()
 }
 
 fn get_uncompressed_size_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> u64 {
@@ -802,8 +802,8 @@ fn get_unix_mode_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> u32 {
     file.as_ref().and_then(|e| e.file.unix_mode()).unwrap_or(0)
 }
 
-fn get_extra_data_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> VecU8 {
-    file.as_ref().and_then(|e| e.file.extra_data()).map(VecU8::from).unwrap_or_default()
+fn get_extra_data_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> Vec<u8> {
+    file.as_ref().and_then(|e| e.file.extra_data()).unwrap_or_default()
 }
 
 fn get_header_start_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) -> u64 {
@@ -832,12 +832,12 @@ fn get_compression_method_impl<'a, R: Read>(file: &Option<Box<Entry<'a, R>>>) ->
 
 fn get_file_data_impl<'a, R: Read>(
     file: &mut Option<Box<Entry<'a, R>>>,
-) -> Result<VecU8, ZipError> {
+) -> Result<Vec<u8>, ZipError> {
     match file.as_mut() {
         Some(file) => {
             let mut buffer = Vec::new();
             match file.read_to_end(&mut buffer) {
-                Ok(_) => Ok(buffer.into()),
+                Ok(_) => Ok(buffer),
                 Err(e) => Err(ZipError::from_io_error(e)),
             }
         }
@@ -848,7 +848,7 @@ fn get_file_data_impl<'a, R: Read>(
 fn get_file_data_with_max_size_impl<'a, R: Read>(
     file: &mut Option<Box<Entry<'a, R>>>,
     max_size: usize,
-) -> Result<VecU8, ZipError> {
+) -> Result<Vec<u8>, ZipError> {
     match file.as_mut() {
         Some(file) => {
             let mut buffer = Vec::new();
@@ -861,7 +861,7 @@ fn get_file_data_with_max_size_impl<'a, R: Read>(
                             max_size
                         )))
                     } else {
-                        Ok(buffer.into())
+                        Ok(buffer)
                     }
                 }
                 Err(e) => Err(ZipError::from_io_error(e)),
@@ -874,14 +874,14 @@ fn get_file_data_with_max_size_impl<'a, R: Read>(
 fn read_bytes_impl<'a, R: Read>(
     file: &mut Option<Box<Entry<'a, R>>>,
     max_bytes: usize,
-) -> Result<VecU8, ZipError> {
+) -> Result<Vec<u8>, ZipError> {
     match file.as_mut() {
         Some(file) => {
             // Grow the buffer only as data arrives instead of eagerly
             // allocating `max_bytes` (which is caller-chosen and may be huge).
             let mut buffer = Vec::new();
             match (&mut **file).take(max_bytes as u64).read_to_end(&mut buffer) {
-                Ok(_) => Ok(buffer.into()),
+                Ok(_) => Ok(buffer),
                 Err(e) => Err(ZipError::from_io_error(e)),
             }
         }

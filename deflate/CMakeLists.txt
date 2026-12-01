@@ -35,6 +35,7 @@ target_include_directories(flate2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(flate2 PRIVATE rust absl::status absl::statusor absl::cord absl::strings absl::span)
 
 add_library(gzip_wrapper gzip_wrapper.cc gzip_wrapper.h)
+target_include_directories(gzip_wrapper PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(gzip_wrapper PRIVATE flate2 rust absl::status absl::statusor absl::strings absl::span)
 
 add_executable(deflate_example main.cc)

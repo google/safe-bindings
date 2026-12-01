@@ -4,25 +4,21 @@ use flate2::write::MultiGzDecoder as Flate2MultiGzDecoder;
 use flate2::GzHeader;
 use std::io::Write;
 
-use crate::vec_u8::VecU8;
 use crate::Compression;
 
-fn write_all_impl<W: Write>(writer: &mut Option<W>, bytes: &[u8]) -> Result<(), VecU8> {
+fn write_all_impl<W: Write>(writer: &mut Option<W>, bytes: &[u8]) -> Result<(), Vec<u8>> {
     if let Some(writer) = writer {
         match writer.write_all(bytes) {
             Ok(()) => Ok(()),
-            Err(e) => Err(VecU8::from(e.to_string())),
+            Err(e) => Err(e.to_string().into_bytes()),
         }
     } else {
-        Err(VecU8::from("No writer available"))
+        Err(b"No writer available".to_vec())
     }
 }
 
 fn header_impl(header: Option<&GzHeader>) -> Option<GzHeader> {
-    match header {
-        Some(h) => Some(h.clone()),
-        None => None.into(),
-    }
+    header.cloned()
 }
 
 #[derive(Default)]
@@ -50,18 +46,18 @@ impl GzDecoder {
     }
 
     /// Attempts to write an entire buffer into this writer.
-    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), VecU8> {
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), Vec<u8>> {
         write_all_impl(&mut self.writer, buf)
     }
 
-    pub fn finish(&mut self) -> Result<VecU8, VecU8> {
+    pub fn finish(&mut self) -> Result<Vec<u8>, Vec<u8>> {
         if let Some(writer) = self.writer.take() {
             match writer.finish() {
-                Ok(buf) => Ok(VecU8::from(buf)),
-                Err(e) => Err(VecU8::from(e.to_string())),
+                Ok(buf) => Ok(buf),
+                Err(e) => Err(e.to_string().into_bytes()),
             }
         } else {
-            Err(VecU8::from("No writer available"))
+            Err(b"No writer available".to_vec())
         }
     }
 }
@@ -72,18 +68,18 @@ impl GzEncoder {
     }
 
     /// Attempts to write an entire buffer into this writer.
-    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), VecU8> {
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), Vec<u8>> {
         write_all_impl(&mut self.writer, buf)
     }
 
-    pub fn finish(&mut self) -> Result<VecU8, VecU8> {
+    pub fn finish(&mut self) -> Result<Vec<u8>, Vec<u8>> {
         if let Some(writer) = self.writer.take() {
             match writer.finish() {
-                Ok(buf) => Ok(VecU8::from(buf)),
-                Err(e) => Err(VecU8::from(e.to_string())),
+                Ok(buf) => Ok(buf),
+                Err(e) => Err(e.to_string().into_bytes()),
             }
         } else {
-            Err(VecU8::from("No writer available"))
+            Err(b"No writer available".to_vec())
         }
     }
 }
@@ -98,18 +94,18 @@ impl MultiGzDecoder {
     }
 
     /// Attempts to write an entire buffer into this writer.
-    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), VecU8> {
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), Vec<u8>> {
         write_all_impl(&mut self.writer, buf)
     }
 
-    pub fn finish(&mut self) -> Result<VecU8, VecU8> {
+    pub fn finish(&mut self) -> Result<Vec<u8>, Vec<u8>> {
         if let Some(writer) = self.writer.take() {
             match writer.finish() {
-                Ok(buf) => Ok(VecU8::from(buf)),
-                Err(e) => Err(VecU8::from(e.to_string())),
+                Ok(buf) => Ok(buf),
+                Err(e) => Err(e.to_string().into_bytes()),
             }
         } else {
-            Err(VecU8::from("No writer available"))
+            Err(b"No writer available".to_vec())
         }
     }
 }

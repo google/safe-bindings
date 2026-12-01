@@ -1,5 +1,4 @@
 use crate::callback_reader::{CallbackFailed, CALLBACK_FAILED_MESSAGE};
-use crate::VecU8;
 use std::io::ErrorKind;
 
 #[repr(C)]
@@ -16,10 +15,9 @@ pub enum ZipErrorCode {
     Internal,
 }
 
-#[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZipError {
-    pub message: VecU8,
+    pub message: Vec<u8>,
     pub code: ZipErrorCode,
     /// Whether this error reports a `CallbackZipArchive` callback (`read_at`
     /// or `size`) that returned a failure. See `is_reader_callback_failure`.
@@ -28,7 +26,7 @@ pub struct ZipError {
 
 impl ZipError {
     #[must_use]
-    pub fn new(message: impl Into<VecU8>, code: ZipErrorCode) -> Self {
+    pub fn new(message: impl Into<Vec<u8>>, code: ZipErrorCode) -> Self {
         Self { message: message.into(), code, from_reader_callback: false }
     }
 
@@ -49,47 +47,47 @@ impl ZipError {
     }
 
     #[must_use]
-    pub fn invalid_argument(message: impl Into<VecU8>) -> Self {
+    pub fn invalid_argument(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::InvalidArgument)
     }
 
     #[must_use]
-    pub fn deadline_exceeded(message: impl Into<VecU8>) -> Self {
+    pub fn deadline_exceeded(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::DeadlineExceeded)
     }
 
     #[must_use]
-    pub fn not_found(message: impl Into<VecU8>) -> Self {
+    pub fn not_found(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::NotFound)
     }
 
     #[must_use]
-    pub fn already_exists(message: impl Into<VecU8>) -> Self {
+    pub fn already_exists(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::AlreadyExists)
     }
 
     #[must_use]
-    pub fn permission_denied(message: impl Into<VecU8>) -> Self {
+    pub fn permission_denied(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::PermissionDenied)
     }
 
     #[must_use]
-    pub fn failed_precondition(message: impl Into<VecU8>) -> Self {
+    pub fn failed_precondition(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::FailedPrecondition)
     }
 
     #[must_use]
-    pub fn out_of_range(message: impl Into<VecU8>) -> Self {
+    pub fn out_of_range(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::OutOfRange)
     }
 
     #[must_use]
-    pub fn unimplemented(message: impl Into<VecU8>) -> Self {
+    pub fn unimplemented(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::Unimplemented)
     }
 
     #[must_use]
-    pub fn internal(message: impl Into<VecU8>) -> Self {
+    pub fn internal(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, ZipErrorCode::Internal)
     }
 }
