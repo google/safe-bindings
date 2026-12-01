@@ -29,8 +29,6 @@ absl::StatusOr<CompressionMethod> ToSecurityZipCompressionMethod(
       return CompressionMethod::kDeflated;
     case rust::CompressionMethod::Tag::Bzip2:
       return CompressionMethod::kBzip2;
-    case rust::CompressionMethod::Tag::Zstd:
-      return CompressionMethod::kZstd;
     case rust::CompressionMethod::Tag::Lzma:
       return CompressionMethod::kLzma;
     case rust::CompressionMethod::Tag::Xz:

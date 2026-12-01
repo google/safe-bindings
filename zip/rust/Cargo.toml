@@ -9,7 +9,12 @@ path = "lib.rs"
 doctest = false
 
 [dependencies]
-zip = { version = "9.0", features = ["deflate", "bzip2", "time", "zstd", "lzma", "xz"] }
+# NOTE(b/592040408): Add `default-features = false` once Crubit's
+# `cargo-cpp_api_from_rust` preserves dependency features in
+# `compile_staticlib` (currently it re-enables default features when compiling
+# the generated bindings staticlib, causing `size_of` assertion failures on
+# `zip::PreparedZipFile` and `zip::write::ZipFileBuilder`).
+zip = { version = "9.0", features = ["deflate", "bzip2", "time", "lzma", "xz"] }
 
 # Used only by the `#[cfg(test)]` modules (`cargo test`).
 [dev-dependencies]

@@ -21,7 +21,6 @@ pub enum CompressionMethod {
     Deflated,
     Stored,
     Bzip2,
-    Zstd,
     Lzma,
     Xz,
     Unsupported,
@@ -35,9 +34,8 @@ impl TryFrom<i32> for CompressionMethod {
             0 => Ok(CompressionMethod::Stored),
             1 => Ok(CompressionMethod::Deflated),
             2 => Ok(CompressionMethod::Bzip2),
-            3 => Ok(CompressionMethod::Zstd),
-            4 => Ok(CompressionMethod::Lzma),
-            5 => Ok(CompressionMethod::Xz),
+            3 => Ok(CompressionMethod::Lzma),
+            4 => Ok(CompressionMethod::Xz),
             _ => Err(format!("Invalid discriminant for CompressionMethod value: {}", value)),
         }
     }
@@ -61,7 +59,6 @@ impl CompressionMethod {
             ZipCrateCompressionMethod::Stored => CompressionMethod::Stored,
             ZipCrateCompressionMethod::Deflated => CompressionMethod::Deflated,
             ZipCrateCompressionMethod::Bzip2 => CompressionMethod::Bzip2,
-            ZipCrateCompressionMethod::Zstd => CompressionMethod::Zstd,
             ZipCrateCompressionMethod::Lzma => CompressionMethod::Lzma,
             ZipCrateCompressionMethod::Xz => CompressionMethod::Xz,
             _ => CompressionMethod::Unsupported,
@@ -73,7 +70,6 @@ impl CompressionMethod {
             CompressionMethod::Deflated => Ok(ZipCrateCompressionMethod::Deflated),
             CompressionMethod::Stored => Ok(ZipCrateCompressionMethod::Stored),
             CompressionMethod::Bzip2 => Ok(ZipCrateCompressionMethod::Bzip2),
-            CompressionMethod::Zstd => Ok(ZipCrateCompressionMethod::Zstd),
             CompressionMethod::Lzma => Ok(ZipCrateCompressionMethod::Lzma),
             CompressionMethod::Xz => Ok(ZipCrateCompressionMethod::Xz),
             CompressionMethod::Unsupported => Err("Unsupported compression method".to_string()),
@@ -98,11 +94,9 @@ impl TryFrom<&ZipWriterFileOptions> for FileOptions<'static, 'static, ()> {
             options = options.compression_method(method.try_into_zip()?);
         }
         // The ranges zip-rs documents for `prepare_next_writer`
-        // (third_party/rust/zip/v9/src/write.rs); Zstd is deliberately
-        // narrower than what zip-rs would accept (it allows down to
-        // `ZSTD_minCLevel()`). A level outside them is reported by zip-rs as
-        // `UnsupportedArchive` (FailedPrecondition), so it is validated here
-        // first to return InvalidArgument instead.
+        // (third_party/rust/zip/v9/src/write.rs). A level outside them is
+        // reported by zip-rs as `UnsupportedArchive` (FailedPrecondition), so
+        // it is validated here first to return InvalidArgument instead.
         //
         // `None` selects the method's default level.
         //
@@ -111,7 +105,6 @@ impl TryFrom<&ZipWriterFileOptions> for FileOptions<'static, 'static, ()> {
         //   built with Zopfli, which this wrapper does not expose so that archives are produced the
         //   same way regardless of how the crate was built. Default is 6.
         // * `Bzip2`: 1 - 9. Default is 6.
-        // * `Zstd`: -7 - 22, with zero being mapped to default level. Default is 3.
         // * `Xz`: 0 - 9. Default is 6.
         // * `Stored` and others: no level is allowed (only `None`).
         if let Some(level) = val.compression_level {
@@ -119,7 +112,6 @@ impl TryFrom<&ZipWriterFileOptions> for FileOptions<'static, 'static, ()> {
             let in_range = match method {
                 CompressionMethod::Deflated | CompressionMethod::Bzip2 => (1..=9).contains(&level),
                 CompressionMethod::Xz => (0..=9).contains(&level),
-                CompressionMethod::Zstd => (-7..=22).contains(&level),
                 _ => false,
             };
             if !in_range {
@@ -156,8 +148,8 @@ impl ZipWriterFileOptions {
     ///
     /// The level is validated against `compression_method` (`Deflated` if
     /// unset) when the entry is started: `Deflated` and `Bzip2` accept 1 - 9,
-    /// `Xz` 0 - 9, `Zstd` -7 - 22, and `Stored` no level at all. Anything
-    /// else makes `start_file` / `add_directory` fail with InvalidArgument.
+    /// `Xz` 0 - 9, and `Stored` no level at all. Anything else makes
+    /// `start_file` / `add_directory` fail with InvalidArgument.
     pub fn compression_level(mut self, level: i64) -> Self {
         self.compression_level = Some(level);
         self
@@ -948,8 +940,6 @@ mod tests {
             (CompressionMethod::Bzip2, 10),
             (CompressionMethod::Xz, -1),
             (CompressionMethod::Xz, 10),
-            (CompressionMethod::Zstd, -8),
-            (CompressionMethod::Zstd, 23),
             (CompressionMethod::Stored, 0),
             (CompressionMethod::Stored, 6),
             (CompressionMethod::Lzma, 6),
@@ -979,8 +969,6 @@ mod tests {
             (CompressionMethod::Bzip2, 9),
             (CompressionMethod::Xz, 0),
             (CompressionMethod::Xz, 9),
-            (CompressionMethod::Zstd, -7),
-            (CompressionMethod::Zstd, 22),
         ];
         let payload: Vec<u8> = (0..4096).flat_map(|i: u32| i.to_le_bytes()).collect();
         for (method, level) in accepted {
