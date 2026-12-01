@@ -14,6 +14,8 @@ doctest = false
 # `compile_staticlib` (currently it re-enables default features when compiling
 # the generated bindings staticlib, causing `size_of` assertion failures on
 # `zip::PreparedZipFile` and `zip::write::ZipFileBuilder`).
+# NOTE(b/393298221): Re-enable `zstd` once a pure-Rust zstd backend is
+# available.
 zip = { version = "9.0", features = ["deflate", "bzip2", "time", "lzma", "xz"] }
 
 # Used only by the `#[cfg(test)]` modules (`cargo test`).
