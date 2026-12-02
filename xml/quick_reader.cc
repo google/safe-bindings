@@ -16,10 +16,12 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
+#include "support/rs_std/slice_ref.h"
 #include "support/rs_std/str_ref.h"
 #include "support/rs_std/vec.h"
 #include "crubit/rust.h"
@@ -30,27 +32,45 @@ namespace {
 
 using ::security::crubit_helpers::StringViewFromVecU8;
 
-rs_std::Vec<uint8_t>& ReturnCached(
-    std::optional<rs_std::Vec<uint8_t>>& cache,
-    absl::FunctionRef<rs_std::Vec<uint8_t>()> get) {
-  if (!cache.has_value()) {
-    cache = get();
-  }
-  return *cache;
+absl::string_view StringViewFromSlice(rs_std::SliceRef<const uint8_t> slice) {
+  return absl::string_view(reinterpret_cast<const char*>(slice.data()),
+                           slice.size());
 }
 
-// The outer optional is the cache, the inner optional is the semantic of the
-// value.
-std::optional<absl::string_view> ReturnCachedOptional(
-    std::optional<std::optional<rs_std::Vec<uint8_t>>>& cache,
-    absl::FunctionRef<std::optional<rs_std::Vec<uint8_t>>()> get) {
-  if (!cache.has_value()) {
-    cache = get();
+absl::string_view SubstringFromSpan(absl::string_view base,
+                                    rust::Span span) {
+  return base.substr(span.begin, span.end - span.begin);
+}
+
+absl::string_view LocalNameFromQName(absl::string_view qname) {
+  size_t colon = qname.find(':');
+  return colon == absl::string_view::npos ? qname : qname.substr(colon + 1);
+}
+
+std::optional<absl::string_view> PrefixFromQName(absl::string_view qname) {
+  size_t colon = qname.find(':');
+  return colon == absl::string_view::npos
+             ? std::nullopt
+             : std::make_optional(qname.substr(0, colon));
+}
+
+std::string NormalizeLineEndings(absl::string_view input) {
+  std::string output;
+  output.reserve(input.size());
+  while (!input.empty()) {
+    size_t cr = input.find('\r');
+    if (cr == absl::string_view::npos) {
+      output.append(input);
+      break;
+    }
+    output.append(input.substr(0, cr));
+    output.push_back('\n');
+    input.remove_prefix(cr + 1);
+    if (!input.empty() && input.front() == '\n') {
+      input.remove_prefix(1);
+    }
   }
-  if ((*cache).has_value()) {
-    return StringViewFromVecU8(**cache);
-  }
-  return std::nullopt;
+  return output;
 }
 
 absl::Status XmlErrorToStatus(rust::XmlError err) {
@@ -67,11 +87,11 @@ absl::Status XmlErrorToStatus(rust::XmlError err) {
 }
 
 absl::StatusOr<absl::string_view> ResolveNamespace(
-    const rs_std::Vec<uint8_t>& qualified_name,
+    rs_std::SliceRef<const uint8_t> qualified_name,
     std::optional<rs_std::Vec<uint8_t>>& cache,
     absl::FunctionRef<
         rs_std::Result<rust::ResolvedName, rust::XmlError>(
-            const rs_std::Vec<uint8_t>&)>
+            rs_std::SliceRef<const uint8_t>)>
         resolver) {
   if (!cache.has_value()) {
     rs_std::Result<rust::ResolvedName, rust::XmlError>
@@ -137,42 +157,56 @@ rust::ReaderConfig ToRustConfig(const QuickReader::Config& config) {
 }  // namespace
 
 absl::string_view QuickReader::Data::Content() & ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(
-      ReturnCached(content_, [this]() { return event_.content(); }));
+  if (!absl::StrContains(raw_content_, '\r')) {
+    return raw_content_;
+  }
+  if (normalized_content_ == nullptr) {
+    normalized_content_ =
+        std::make_unique<std::string>(NormalizeLineEndings(raw_content_));
+  }
+  return *normalized_content_;
 }
 
 absl::string_view QuickReader::Name::QualifiedName() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(
-      ReturnCached(qualified_name_, [this]() { return event_.qname(); }));
+  return qname_;
 }
 
 absl::string_view QuickReader::Name::LocalName() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(
-      ReturnCached(local_name_, [this]() { return event_.local_name(); }));
+  return LocalNameFromQName(qname_);
 }
 
 std::optional<absl::string_view> QuickReader::Name::NamespacePrefix() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return ReturnCachedOptional(namespace_prefix_,
-                              [this]() { return event_.namespace_prefix(); });
+  return PrefixFromQName(qname_);
 }
 
 absl::StatusOr<absl::string_view> QuickReader::Name::ResolvedNamespace() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
   return ResolveNamespace(
-      ReturnCached(qualified_name_, [this]() { return event_.qname(); }),
-      resolved_namespace_, [this](const rs_std::Vec<uint8_t>& qualified_name) {
+      rs_std::SliceRef<const uint8_t>(
+          reinterpret_cast<const uint8_t*>(qname_.data()), qname_.size()),
+      resolved_namespace_,
+      [this](rs_std::SliceRef<const uint8_t> qualified_name) {
         return reader_->resolve_tag(qualified_name);
       });
 }
 
 bool QuickReader::Name::LocalNameValid() const {
-  return event_.local_name_valid;
+  // SAFETY: `qname_` is valid UTF-8 and ':' is single-byte ASCII, so the local
+  // name slice starts and ends on valid UTF-8 boundaries.
+  return rust::is_valid_ncname_str(
+      rs_std::StrRef::FromUtf8Unchecked(LocalNameFromQName(qname_)));
 }
 
-bool QuickReader::Name::PrefixValid() const { return event_.prefix_valid; }
+bool QuickReader::Name::PrefixValid() const {
+  std::optional<absl::string_view> prefix = PrefixFromQName(qname_);
+  // SAFETY: `qname_` is valid UTF-8 and ':' is single-byte ASCII, so `*prefix`
+  // starts and ends on valid UTF-8 boundaries.
+  return !prefix.has_value() || rust::is_valid_ncname_str(
+                                    rs_std::StrRef::FromUtf8Unchecked(*prefix));
+}
 
 QuickReader& QuickReader::operator=(QuickReader&& other) noexcept {
   if (this == &other) {
@@ -226,72 +260,61 @@ absl::StatusOr<QuickReader> QuickReader::CreateBorrowingWithConfig(
 
 absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  rs_std::Result<rust::XmlEvent, rust::XmlError> result =
-      reader_->next_event();
+  rs_std::Result<rust::FastEvent, rust::XmlError> result =
+      reader_->next_event_fast();
   if (!result.has_value()) {
     return XmlErrorToStatus(std::move(result).err());
   }
-  rust::XmlEvent event = std::move(result).value();
-  switch (event.event_type().tag) {
+  const rust::FastEvent fast = std::move(result).value();
+  switch (fast.event_type.tag) {
     case rust::EventType::Tag::Empty:
     case rust::EventType::Tag::Start: {
-      rs_std::Result<rs_std::Option<rust::Range>,
-                     rust::XmlError>
-          range_result = reader_->subtree_range();
-      if (!range_result.has_value()) {
-        absl::Status status = XmlErrorToStatus(std::move(range_result).err());
-        return absl::Status(
-            status.code(), absl::StrCat("Range is not ok: ", status.message()));
-      }
-      std::optional<rust::Range> opt_range =
-          std::move(range_result).value();
       std::optional<absl::string_view> inner_xml;
       std::optional<absl::string_view> outer_xml;
-      if (opt_range.has_value()) {
+      if (fast.has_subtree_range) {
         ASSIGN_OR_RETURN(Substrings substrings,
-                         RangeToString(std::move(*opt_range), xml_));
+                         RangeToString(fast.subtree_range, xml_));
         inner_xml = substrings.inner;
         outer_xml = substrings.outer;
       }
-      rust::Attributes attrs = event.attrs();
       bool self_closing =
-          event.event_type().tag == rust::EventType::Tag::Empty;
-      auto result =
-          Start{.name = Name(std::move(event), reader_.get()),
-                .attributes = Attributes(std::move(attrs), reader_.get()),
-                .inner_xml = inner_xml,
-                .outer_xml = outer_xml,
-                .self_closing = self_closing};
-      return result;
+          fast.event_type.tag == rust::EventType::Tag::Empty;
+      absl::string_view qname = SubstringFromSpan(xml_, fast.data_span);
+      return Start{
+          .name = Name(qname, reader_.get()),
+          .attributes = Attributes(SubstringFromSpan(xml_, fast.attrs_span),
+                                   qname.size(), fast.resolving_namespaces,
+                                   fast.yield_xmlns_attributes, reader_.get()),
+          .inner_xml = inner_xml,
+          .outer_xml = outer_xml,
+          .self_closing = self_closing};
     }
     case rust::EventType::Tag::End:
-      return End{.name = Name(std::move(event), reader_.get())};
+      return End{
+          .name = Name(SubstringFromSpan(xml_, fast.data_span), reader_.get())};
     case rust::EventType::Tag::Text:
-      return Text{.data = Data(std::move(event))};
+      return Text{.data = Data(SubstringFromSpan(xml_, fast.data_span))};
     case rust::EventType::Tag::CData:
-      return CData{.data = Data(std::move(event))};
+      return CData{.data = Data(SubstringFromSpan(xml_, fast.data_span))};
     case rust::EventType::Tag::Comment:
-      return Comment{.data = Data(std::move(event))};
+      return Comment{.data = Data(SubstringFromSpan(xml_, fast.data_span))};
     case rust::EventType::Tag::Decl:
-      return Decl{.data = Data(std::move(event))};
+      return Decl{.data = Data(SubstringFromSpan(xml_, fast.data_span))};
     case rust::EventType::Tag::PI:
-      return PI{.data = Data(std::move(event))};
+      return PI{.data = Data(SubstringFromSpan(xml_, fast.data_span))};
     case rust::EventType::Tag::DocType:
-      return DocType{.data = Data(std::move(event))};
-    case rust::EventType::Tag::GeneralRef: {
-      std::string expanded(StringViewFromVecU8(event.expanded_entity));
-      Data data(std::move(event));
-      return GeneralRef{.data = std::move(data),
-                        .expanded = std::move(expanded)};
-    }
+      return DocType{.data = Data(SubstringFromSpan(xml_, fast.data_span))};
+    case rust::EventType::Tag::GeneralRef:
+      return GeneralRef{.data = Data(SubstringFromSpan(xml_, fast.data_span)),
+                        .expanded = std::string(StringViewFromSlice(
+                            reader_->last_expanded_entity()))};
     case rust::EventType::Tag::Eof:
       return Eof{};
   }
   // If this is reached, the event value is likely invalid and undefined
   // behaviour might be triggering. Following go/logging#severity, this
   // means the need to abort.
-  LOG(FATAL) << "Invalid event type: "
-             << static_cast<int>(event.event_type().tag);
+  LOG(FATAL) << "Invalid event type: " << static_cast<int>(fast.event_type.tag);
 }
 
 QuickReader::Span QuickReader::LastEventSpan() const {
@@ -311,22 +334,21 @@ absl::string_view QuickReader::Attribute::QualifiedName() &
 
 absl::string_view QuickReader::Attribute::LocalName() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(
-      ReturnCached(local_name_, [this]() { return attribute_.local_name(); }));
+  return LocalNameFromQName(QualifiedName());
 }
 
 std::optional<absl::string_view> QuickReader::Attribute::NamespacePrefix() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return ReturnCachedOptional(
-      namespace_prefix_, [this]() { return attribute_.namespace_prefix(); });
+  return PrefixFromQName(QualifiedName());
 }
 
 absl::StatusOr<absl::string_view> QuickReader::Attribute::ResolvedNamespace() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return ResolveNamespace(attribute_.key, resolved_namespace_,
-                          [this](const rs_std::Vec<uint8_t>& qualified_key) {
-                            return reader_->resolve_attribute(qualified_key);
-                          });
+  return ResolveNamespace(
+      attribute_.key, resolved_namespace_,
+      [this](rs_std::SliceRef<const uint8_t> qualified_key) {
+        return reader_->resolve_attribute(qualified_key);
+      });
 }
 
 absl::string_view QuickReader::Attribute::Value() &
@@ -344,8 +366,18 @@ bool QuickReader::Attribute::PrefixValid() const {
 
 absl::StatusOr<std::optional<QuickReader::Attribute>>
 QuickReader::Attributes::NextAttribute() ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  if (raw_tag_.empty()) {
+    return std::nullopt;
+  }
+  if (!attributes_.has_value()) {
+    // SAFETY: `raw_tag_` is a subslice of UTF-8-validated `xml_` delimited by
+    // ASCII tag boundaries.
+    attributes_.emplace(rust::Attributes::from_raw(
+        rs_std::StrRef::FromUtf8Unchecked(raw_tag_), name_len_,
+        resolving_namespaces_, yield_xmlns_attributes_));
+  }
   rs_std::Result<rs_std::Option<rust::Attribute>, rs_std::Vec<uint8_t>>
-      attr_result = attributes_.next_attribute();
+      attr_result = attributes_->next_attribute();
   if (!attr_result.has_value()) {
     return absl::InternalError(
         absl::StrCat("Failed to read attribute: ",
