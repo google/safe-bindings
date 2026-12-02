@@ -2,7 +2,6 @@
 #define SAFE_BINDINGS_XML_QUICK_READER_H_
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,7 +24,6 @@ using IntoDeserializer = ::serde_core::de::IntoDeserializer<T>;
 #include "absl/log/die_if_null.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "support/rs_std/vec.h"
 #include "crubit/rust.h"
 
 namespace security::xml {
@@ -122,10 +120,12 @@ class QuickReader {
   // Lifetime: Events and their child accessor objects (Name, Attribute,
   // Attributes) hold non-owning pointers to the QuickReader's heap-allocated
   // parser state, so the QuickReader (or the instance it was moved into) must
-  // outlive them. In addition, views returned by Data, Name, and Attribute
-  // accessors borrow from cached buffers owned by that Event/Attribute object,
-  // so the Event/Attribute (or the instance it was moved into) must outlive any
-  // view obtained from it.
+  // outlive them. Views returned by Data, Name, and Attribute accessors borrow
+  // from the input `xml` buffer, from heap-allocated buffers owned by that
+  // Event/Attribute, or (for ResolvedNamespace()) from the QuickReader's
+  // current namespace resolver state. Thus, the Event/Attribute (or the
+  // instance it was moved into) must outlive any view obtained from it, and
+  // ResolvedNamespace() views must not outlive the next NextEvent() call.
   //
   // Accessors are `&`-qualified with ABSL_ATTRIBUTE_LIFETIME_BOUND, so Clang
   // rejects (-Werror,-Wdangling) dangling initializations chained off a
@@ -178,14 +178,11 @@ class QuickReader {
 
 class QuickReader::Data {
  public:
-  // The returned `string_view` must not outlive `*this`. A safer way to do this
-  // would be to return a `std::string`, but that would force an extra copy for
-  // every call. There already is a copy made on the Rust side, for other
-  // reasons (lifetimes of references to the reader from the event), but sadly
-  // we cannot turn that directly into a `std::string` there, because inside
-  // Rust one cannot construct a `std::string`. Therefore Rust always delivers a
-  // `rs_std::Vec<uint8_t>`. Turning that into a `std::string` on the C++ side
-  // would be the second copy.
+  // Returns a view of the event's normalized content. When no '\r' line-ending
+  // normalization is needed, the view borrows directly from the input `xml`
+  // buffer; otherwise it borrows from a normalized buffer owned by `*this`.
+  // The returned `string_view` must not outlive `*this` (or the instance it
+  // was moved into) or the `QuickReader` / input `xml` buffer.
   //
   // WARNING: The returned string_view is NOT null-terminated. Do NOT pass
   // `.data()` to C APIs expecting null-terminated strings (`printf("%s")`,
@@ -196,21 +193,23 @@ class QuickReader::Data {
  private:
   friend class QuickReader;
 
-  explicit Data(rust::XmlEvent event) : event_(std::move(event)) {}
+  explicit Data(absl::string_view raw_content) : raw_content_(raw_content) {}
 
-  rust::XmlEvent event_;
-  // `content_` is lazily initialized to avoid copying the content if it is not
-  // needed, which might frequently be the case.
-  std::optional<rs_std::Vec<uint8_t>> content_;
+  absl::string_view raw_content_;
+  // Lazily allocated only when `raw_content_` contains '\r' and requires line
+  // ending normalization. Heap-allocated via `unique_ptr` so views remain
+  // valid across `Data`/`Event` moves even for short (SSO) strings.
+  std::unique_ptr<std::string> normalized_content_;
 };
 
 class QuickReader::Name {
  public:
-  // The returned `string_view`s must not outlive `*this`. A safer way to do
-  // this would be to return a `std::string`, but that would force an extra copy
-  // for every call. Even if there were just one call, there would be two
-  // copies, because inside Rust one cannot construct a `std::string` so it's
-  // always input -> `rs_std::Vec<uint8_t>` -> `std::string`.
+  // `QualifiedName()`, `LocalName()`, and `NamespacePrefix()` return views
+  // directly into the input `xml` buffer. `ResolvedNamespace()` returns a view
+  // into the `QuickReader`'s current namespace resolver state, which remains
+  // valid until the next `NextEvent()` call or `QuickReader` destruction. The
+  // returned `string_view`s must not outlive `*this`, the `QuickReader`, or
+  // (for `ResolvedNamespace()`) the next `NextEvent()` call.
   //
   // WARNING: The returned string_views are NOT null-terminated. Do NOT pass
   // `.data()` to C-style APIs expecting null-terminated strings.
@@ -235,26 +234,22 @@ class QuickReader::Name {
   friend class QuickReader;
 
   // `reader` is not owned by the constructed object and must outlive it.
-  Name(rust::XmlEvent event,
-       rust::QuickReader* absl_nonnull reader
-           ABSL_ATTRIBUTE_LIFETIME_BOUND)
-      : reader_(ABSL_DIE_IF_NULL(reader)), event_(std::move(event)) {}
+  Name(absl::string_view qname, rust::QuickReader* absl_nonnull reader
+                                    ABSL_ATTRIBUTE_LIFETIME_BOUND)
+      : reader_(ABSL_DIE_IF_NULL(reader)), qname_(qname) {}
 
   rust::QuickReader* reader_;  // Not owned.
-  rust::XmlEvent event_;
-  // The following 4 fields are lazily initialized to avoid copying the content
-  // if not needed, which might frequently be the case.
-  std::optional<rs_std::Vec<uint8_t>> qualified_name_;
-  std::optional<rs_std::Vec<uint8_t>> local_name_;
-  // The double-optional is on purpose: the outer one is for the lazy retrieval.
-  // The inner one matches the Rust API, which can signal that there was no
-  // prefix (no ":" in the qualified name) as opposed to an empty prefix.
-  std::optional<std::optional<rs_std::Vec<uint8_t>>> namespace_prefix_;
-  std::optional<rs_std::Vec<uint8_t>> resolved_namespace_;
+  absl::string_view qname_;
 };
 
 class QuickReader::Attribute {
  public:
+  // `QualifiedName()`, `LocalName()`, `NamespacePrefix()`, and `Value()` return
+  // views into buffers owned by `*this` (valid as long as `*this` or the
+  // instance it was moved into is alive). `ResolvedNamespace()` returns a view
+  // into the `QuickReader`'s current namespace resolver state (valid until the
+  // next `NextEvent()` call or `QuickReader` destruction).
+  //
   // WARNING: The returned string_views from Attribute methods are NOT
   // null-terminated. Do NOT pass `.data()` to C-style APIs expecting
   // null-terminated strings.
@@ -282,7 +277,7 @@ class QuickReader::Attribute {
  private:
   friend class Attributes;
 
-  Attribute(rust::Attribute attribute,
+  Attribute(rust::Attribute&& attribute,
             rust::QuickReader* absl_nonnull reader
                 ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : reader_(ABSL_DIE_IF_NULL(reader)), attribute_(std::move(attribute)) {}
@@ -290,15 +285,6 @@ class QuickReader::Attribute {
   rust::QuickReader* reader_;  // Not owned.
   // Owns the key and value, which are returned as views into it.
   rust::Attribute attribute_;
-  // The following 3 fields are computed by Rust on demand, so they are lazily
-  // initialized to avoid the work if not needed, which might frequently be
-  // the case.
-  std::optional<rs_std::Vec<uint8_t>> local_name_;
-  // The double-optional is on purpose: the outer one is for the lazy retrieval.
-  // The inner one matches the Rust API, which can signal that there was no
-  // prefix (no ":" in the qualified name) as opposed to an empty prefix.
-  std::optional<std::optional<rs_std::Vec<uint8_t>>> namespace_prefix_;
-  std::optional<rs_std::Vec<uint8_t>> resolved_namespace_;
 };
 
 class QuickReader::Attributes {
@@ -308,10 +294,11 @@ class QuickReader::Attributes {
   //
   // Lifetime: the returned Attribute holds a non-owning pointer to the
   // QuickReader's heap-allocated parser state (used by ResolvedNamespace()),
-  // and its accessors hand out views into cached buffers owned by the
-  // Attribute itself. The QuickReader must outlive the Attribute, and the
-  // Attribute (or the instance it was moved into) must outlive any view taken
-  // from it.
+  // and its key/value accessors hand out views into buffers owned by the
+  // Attribute itself, while ResolvedNamespace() borrows from the QuickReader's
+  // current namespace resolver state (valid until the next NextEvent() call).
+  // The QuickReader must outlive the Attribute, and the Attribute (or the
+  // instance it was moved into) must outlive any view taken from it.
   //
   // KNOWN GAP: the return type routes through std::optional, and
   // `std::optional::operator->` is the one optional accessor that is neither
@@ -332,13 +319,24 @@ class QuickReader::Attributes {
   friend class QuickReader;
 
   // `reader` is not owned by the constructed object and must outlive it.
-  Attributes(rust::Attributes attributes,
+  Attributes(absl::string_view raw_tag, size_t name_len,
+             bool resolving_namespaces, bool yield_xmlns_attributes,
              rust::QuickReader* absl_nonnull reader
                  ABSL_ATTRIBUTE_LIFETIME_BOUND)
-      : reader_(ABSL_DIE_IF_NULL(reader)), attributes_(std::move(attributes)) {}
+      : reader_(ABSL_DIE_IF_NULL(reader)),
+        raw_tag_(raw_tag),
+        name_len_(name_len),
+        resolving_namespaces_(resolving_namespaces),
+        yield_xmlns_attributes_(yield_xmlns_attributes) {}
 
   rust::QuickReader* reader_;  // Not owned.
-  rust::Attributes attributes_;
+  absl::string_view raw_tag_;
+  size_t name_len_;
+  bool resolving_namespaces_;
+  bool yield_xmlns_attributes_;
+  // Lazily initialized on the first NextAttribute() call when `raw_tag_` is
+  // non-empty, avoiding Rust FFI and move overhead when attributes are unused.
+  std::optional<rust::Attributes> attributes_;
 };
 
 struct QuickReader::Start {

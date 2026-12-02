@@ -101,6 +101,45 @@ fn normalize_whitespace(input: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// Fast ASCII-first check matching `source.chars().all(|c| c.is_xml_char())`.
+fn is_all_xml_chars(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r' {
+                return false;
+            }
+            i += 1;
+        } else {
+            let Some(ch) = source[i..].chars().next() else {
+                break;
+            };
+            if !ch.is_xml_char() {
+                return false;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    true
+}
+
+/// Checks whether `name` is a valid XML NCName.
+pub fn is_valid_ncname_str(name: &str) -> bool {
+    is_valid_ncname(name)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResolveStatus {
+    #[default]
+    Ok,
+    NamespacesDisabled,
+    Unbound,
+    Unknown,
+}
+
 /// Computes (local name is valid, prefix is valid) for a given `QName`.
 fn compute_validity(name: &QName) -> (bool, bool) {
     (
@@ -246,6 +285,21 @@ pub struct Attributes<'a> {
 }
 
 impl<'a> Attributes<'a> {
+    /// Creates an `Attributes` iterator from the raw start-tag slice (`raw_tag`) and the byte
+    /// length of the leading tag name (`name_len`), preserving attribute error byte offsets.
+    pub fn from_raw(
+        raw_tag: &'a str,
+        name_len: usize,
+        resolving_namespaces: bool,
+        yield_xmlns_attributes: bool,
+    ) -> Self {
+        Self {
+            inner: Some(QuickAttributes::new(raw_tag, name_len)),
+            resolving_namespaces,
+            yield_xmlns_attributes,
+        }
+    }
+
     /// Forwards `Iterator::next` so that Crubit can bridge it into C++.
     pub fn next_attribute(&mut self) -> Result<Option<Attribute>, Vec<u8>> {
         <Self as Iterator>::next(self).transpose()
@@ -470,6 +524,7 @@ impl Default for ReaderConfig {
     }
 }
 
+#[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Range {
     pub outer_begin: usize,
@@ -479,10 +534,25 @@ pub struct Range {
 }
 
 /// Byte offsets `[begin, end)` into the input.
+#[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub begin: usize,
     pub end: usize,
+}
+
+/// Zero-copy, `Copy` event descriptor returned by [`QuickReader::next_event_fast`].
+/// Byte spans index directly into the input `source` passed to `create_with_config`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FastEvent {
+    pub event_type: EventType,
+    pub data_span: Span,
+    pub attrs_span: Span,
+    pub subtree_range: Range,
+    pub has_subtree_range: bool,
+    pub resolving_namespaces: bool,
+    pub yield_xmlns_attributes: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -538,6 +608,7 @@ impl<'a> Reader<'a> {
 ///
 /// NOTE: b/259749095 - Use the `quick_xml` type directly, once generics is supported by Crubit.
 pub struct QuickReader<'a> {
+    source: &'a str,
     reader: Reader<'a>,
     ranges: Option<Result<Vec<Range>, String>>, // empty if the XML substrings feature is disabled
     start_event_count: usize,                   /* how many start and empty events have been
@@ -547,6 +618,8 @@ pub struct QuickReader<'a> {
     // added to them to get offsets into the input.
     bom_len: usize,
     last_event_span: Span,
+    last_start_qname_span: Span,
+    last_expanded_entity: Vec<u8>,
     last_error_position: usize,
 }
 
@@ -556,12 +629,15 @@ pub struct QuickReader<'a> {
 impl<'a> Default for QuickReader<'a> {
     fn default() -> Self {
         Self {
+            source: "",
             reader: Reader::Plain(quick_xml::reader::Reader::<&'a [u8]>::from_str("")),
             ranges: None,
             start_event_count: 0,
             yield_xmlns_attributes: false,
             bom_len: 0,
             last_event_span: Span::default(),
+            last_start_qname_span: Span::default(),
+            last_expanded_entity: Vec::new(),
             last_error_position: 0,
         }
     }
@@ -632,7 +708,7 @@ impl<'a> QuickReader<'a> {
     /// for the entire lifetime of the returned `QuickReader<'a>` and any `XmlEvent<'a>` /
     /// `Attributes<'a>` derived from it.
     pub fn create_with_config(source: &'a str, config: ReaderConfig) -> Result<Self, XmlError> {
-        if !source.chars().all(|c| c.is_xml_char()) {
+        if !is_all_xml_chars(source) {
             return Err(XmlError::invalid_argument("Illegal XML character"));
         }
         let ranges = if config.xml_substrings { Some(Self::collect_ranges(source)) } else { None };
@@ -646,12 +722,15 @@ impl<'a> QuickReader<'a> {
             Reader::Ns(ns_reader)
         };
         Ok(Self {
+            source,
             reader,
             ranges,
             start_event_count: 0,
             yield_xmlns_attributes: config.yield_xmlns_attributes,
             bom_len: if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 },
             last_event_span: Span::default(),
+            last_start_qname_span: Span::default(),
+            last_expanded_entity: Vec::new(),
             last_error_position: 0,
         })
     }
@@ -787,6 +866,194 @@ impl<'a> QuickReader<'a> {
                 local_name: local.into_inner().into(),
             }),
         }
+    }
+
+    /// Computes the byte `[begin, end)` span of a subslice `inner` borrowed from `self.source`,
+    /// returning an internal error if a non-empty slice does not point within `self.source`.
+    #[inline]
+    fn subslice_span(&self, inner: &[u8]) -> Result<Span, XmlError> {
+        if inner.is_empty() {
+            return Ok(Span::default());
+        }
+        let base = self.source.as_bytes();
+        let base_start = base.as_ptr() as usize;
+        let inner_start = inner.as_ptr() as usize;
+        if let Some(offset) = inner_start.checked_sub(base_start) {
+            if let Some(end) = offset.checked_add(inner.len()) {
+                if end <= base.len() {
+                    debug_assert_eq!(&base[offset..end], inner);
+                    return Ok(Span { begin: offset, end });
+                }
+            }
+        }
+        Err(XmlError::internal("Event slice outside input buffer."))
+    }
+
+    /// Parses and returns the next event as a zero-copy `FastEvent` referencing byte spans into
+    /// `self.source`.
+    pub fn next_event_fast(&mut self) -> Result<FastEvent, XmlError> {
+        let begin = self.input_offset(self.reader.buffer_position());
+        match self.reader.read_event() {
+            Ok(event) => {
+                let end = self.input_offset(self.reader.buffer_position());
+                self.last_event_span = Span { begin, end };
+                self.update_start_event_count(&event);
+                let resolving_namespaces = matches!(self.reader, Reader::Ns(_));
+                let mut fast = FastEvent {
+                    event_type: EventType::Eof,
+                    data_span: Span::default(),
+                    attrs_span: Span::default(),
+                    subtree_range: Range::default(),
+                    has_subtree_range: false,
+                    resolving_namespaces,
+                    yield_xmlns_attributes: self.yield_xmlns_attributes,
+                };
+                match &event {
+                    Event::Start(bytes_start) | Event::Empty(bytes_start) => {
+                        let name = bytes_start.name();
+                        if let Err(e) = check_name_len(name.as_ref()) {
+                            self.last_error_position = begin;
+                            return Err(XmlError::invalid_argument(e));
+                        }
+                        fast.event_type = if matches!(event, Event::Empty(_)) {
+                            EventType::Empty
+                        } else {
+                            EventType::Start
+                        };
+                        let tag_span = self.subslice_span(bytes_start.as_bytes())?;
+                        fast.data_span = Span {
+                            begin: tag_span.begin,
+                            end: (tag_span.begin + name.0.len()).min(tag_span.end),
+                        };
+                        if !bytes_start.attributes_raw().is_empty() {
+                            fast.attrs_span = tag_span;
+                        }
+                        self.last_start_qname_span = fast.data_span;
+                        if self.ranges.is_some() {
+                            match self.subtree_range() {
+                                Ok(Some(range)) => {
+                                    fast.subtree_range = range;
+                                    fast.has_subtree_range = true;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let mut msg = b"Range is not ok: ".to_vec();
+                                    msg.extend_from_slice(&err.message);
+                                    return Err(XmlError { message: msg, code: err.code });
+                                }
+                            }
+                        }
+                    }
+                    Event::End(bytes_end) => {
+                        let name = bytes_end.name();
+                        if let Err(e) = check_name_len(name.as_ref()) {
+                            self.last_error_position = begin;
+                            return Err(XmlError::invalid_argument(e));
+                        }
+                        fast.event_type = EventType::End;
+                        fast.data_span = if begin == end {
+                            self.last_start_qname_span
+                        } else {
+                            self.subslice_span(name.0.as_bytes())?
+                        };
+                    }
+                    Event::Text(b) | Event::Comment(b) | Event::DocType(b) => {
+                        fast.event_type = match &event {
+                            Event::Text(_) => EventType::Text,
+                            Event::Comment(_) => EventType::Comment,
+                            _ => EventType::DocType,
+                        };
+                        fast.data_span = self.subslice_span(b.as_bytes())?;
+                    }
+                    Event::CData(b) => {
+                        fast.event_type = EventType::CData;
+                        fast.data_span = self.subslice_span(b.as_bytes())?;
+                    }
+                    Event::Decl(b) => {
+                        fast.event_type = EventType::Decl;
+                        fast.data_span = self.subslice_span(b.as_bytes())?;
+                    }
+                    Event::PI(b) => {
+                        fast.event_type = EventType::PI;
+                        fast.data_span = self.subslice_span(b.as_bytes())?;
+                    }
+                    Event::GeneralRef(bytes_ref) => {
+                        let inner = bytes_ref.as_bytes();
+                        match expand(inner) {
+                            Ok(expanded) => self.last_expanded_entity = expanded,
+                            Err(e) => {
+                                self.last_error_position = begin;
+                                return Err(XmlError::invalid_argument(e));
+                            }
+                        }
+                        fast.event_type = EventType::GeneralRef;
+                        fast.data_span = self.subslice_span(inner)?;
+                    }
+                    Event::Eof => {
+                        fast.event_type = EventType::Eof;
+                    }
+                }
+                Ok(fast)
+            }
+            Err(err) => {
+                self.last_error_position = match err {
+                    QuickXmlError::Namespace(_) => begin,
+                    _ => self.input_offset(self.reader.error_position()),
+                };
+                let code = match err {
+                    QuickXmlError::Io(_) => XmlErrorCode::Internal,
+                    _ => XmlErrorCode::InvalidArgument,
+                };
+                Err(XmlError::new(err.to_string(), code))
+            }
+        }
+    }
+
+    /// Returns the expanded bytes of the most recent `GeneralRef` event from `next_event_fast`.
+    pub fn last_expanded_entity(&self) -> &[u8] {
+        &self.last_expanded_entity
+    }
+
+    /// Zero-copy namespace URI resolution returning a slice borrowing from `self`.
+    fn resolve_uri<'b>(
+        &'b self,
+        qname: &str,
+        is_attribute: bool,
+        status: &mut ResolveStatus,
+    ) -> &'b [u8] {
+        let Reader::Ns(ns_reader) = &self.reader else {
+            *status = ResolveStatus::NamespacesDisabled;
+            return b"";
+        };
+        let (resolve_result, _) = ns_reader.resolver().resolve(QName(qname), !is_attribute);
+        match resolve_result {
+            ResolveResult::Unbound => {
+                *status = ResolveStatus::Unbound;
+                b""
+            }
+            ResolveResult::Unknown(_) => {
+                *status = ResolveStatus::Unknown;
+                b""
+            }
+            ResolveResult::Bound(ns) => {
+                *status = ResolveStatus::Ok;
+                ns.0.as_bytes()
+            }
+        }
+    }
+
+    /// Zero-copy namespace URI resolution for tag names.
+    pub fn resolve_tag_uri<'b>(&'b self, qname: &str, status: &mut ResolveStatus) -> &'b [u8] {
+        self.resolve_uri(qname, false, status)
+    }
+
+    /// Zero-copy namespace URI resolution for attribute names.
+    pub fn resolve_attribute_uri<'b>(
+        &'b self,
+        qname: &str,
+        status: &mut ResolveStatus,
+    ) -> &'b [u8] {
+        self.resolve_uri(qname, true, status)
     }
 
     /// Resolves the given attribute name to a namespace URI + the local name.
