@@ -58,14 +58,10 @@ class NodeView {
 
   // Accesses an element in a map by key.
   // Returns a `NodeView` for which `IsDefined()` is false if the node is not a
-  // map or the key is not found.
+  // map, the key is not found, or the key is null or not valid UTF-8.
   NodeView operator[](rs_std::StrRef key) const;
-  NodeView operator[](const char* key) const {
-    return operator[](rs_std::StrRef::FromUtf8Unchecked(key));
-  }
-  NodeView operator[](absl::string_view key) const {
-    return operator[](rs_std::StrRef::FromUtf8Unchecked(key));
-  }
+  NodeView operator[](const char* key) const;
+  NodeView operator[](absl::string_view key) const;
 
   // A safer version of `operator[]` for sequence.
   std::optional<NodeView> Get(size_t index) const;
@@ -211,15 +207,11 @@ class Node {
 
   // Accesses an element in a map by key.
   // Returns a `NodeView` for which `IsDefined()` is false if the node is not a
-  // map or the key is not found.
+  // map, the key is not found, or the key is null or not valid UTF-8.
   NodeView operator[](rs_std::StrRef key) const ABSL_ATTRIBUTE_LIFETIME_BOUND;
-  NodeView operator[](const char* key) const ABSL_ATTRIBUTE_LIFETIME_BOUND {
-    return operator[](rs_std::StrRef::FromUtf8Unchecked(key));
-  }
+  NodeView operator[](const char* key) const ABSL_ATTRIBUTE_LIFETIME_BOUND;
   NodeView operator[](absl::string_view key) const
-      ABSL_ATTRIBUTE_LIFETIME_BOUND {
-    return operator[](rs_std::StrRef::FromUtf8Unchecked(key));
-  }
+      ABSL_ATTRIBUTE_LIFETIME_BOUND;
   // Accesses an element in a sequence by index.
   // Returns a `NodeView` for which `IsDefined()` is false if the node is not a
   // sequence or the index is out of bounds.
@@ -264,19 +256,15 @@ absl::StatusOr<std::string> Dump(const Node& node);
 std::ostream& operator<<(std::ostream& out, const Node& node);
 
 // Parses a YAML string `input` and returns an owning `Node`.
-// Returns an error if parsing fails.
+// Returns `absl::InvalidArgumentError` if `input` is null, not valid UTF-8, or
+// fails YAML parsing.
 absl::StatusOr<Node> Load(rs_std::StrRef input);
-
-inline absl::StatusOr<Node> Load(absl::string_view input) {
-  return Load(rs_std::StrRef::FromUtf8Unchecked(input));
-}
-
-inline absl::StatusOr<Node> Load(const char* input) {
-  return Load(rs_std::StrRef::FromUtf8Unchecked(input));
-}
+absl::StatusOr<Node> Load(absl::string_view input);
+absl::StatusOr<Node> Load(const char* input);
 
 // Helper functions to convert primitive C++ types to `rust::YamlOwned`
-// values.
+// values. `ToYaml(const char*)` requires `value` to be non-null and valid
+// UTF-8 (CHECK-fails otherwise).
 rust::YamlOwned ToYaml(int64_t value);
 rust::YamlOwned ToYaml(int value);
 rust::YamlOwned ToYaml(double value);

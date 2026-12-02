@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "crubit_helpers/string_conversions.h"
+#include "absl/log/absl_check.h"
 #include "absl/log/die_if_null.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -39,6 +40,21 @@ NodeView NodeView::operator[](size_t index) const {
 NodeView NodeView::operator[](rs_std::StrRef key) const {
   auto val = view_.get_at_key(key);
   return NodeView(val.has_value() ? *val : rust::NodeView());
+}
+
+NodeView NodeView::operator[](const char* key) const {
+  if (key == nullptr) {
+    return NodeView();
+  }
+  return operator[](absl::string_view(key));
+}
+
+NodeView NodeView::operator[](absl::string_view key) const {
+  std::optional<rs_std::StrRef> utf8_key = rs_std::StrRef::FromUtf8(key);
+  if (!utf8_key.has_value()) {
+    return NodeView();
+  }
+  return operator[](*utf8_key);
 }
 
 std::optional<NodeView> NodeView::Get(size_t index) const {
@@ -141,6 +157,21 @@ NodeView Node::operator[](rs_std::StrRef key) const {
   auto val = node_.get_at_key(key);
   return NodeView(val.has_value() ? *val : rust::NodeView());
 }
+
+NodeView Node::operator[](const char* key) const {
+  if (key == nullptr) {
+    return NodeView();
+  }
+  return operator[](absl::string_view(key));
+}
+
+NodeView Node::operator[](absl::string_view key) const {
+  std::optional<rs_std::StrRef> utf8_key = rs_std::StrRef::FromUtf8(key);
+  if (!utf8_key.has_value()) {
+    return NodeView();
+  }
+  return operator[](*utf8_key);
+}
 NodeView Node::operator[](size_t index) const {
   auto val = node_.get_at_index(index);
   return NodeView(val.has_value() ? *val : rust::NodeView());
@@ -198,6 +229,21 @@ absl::StatusOr<Node> Load(rs_std::StrRef input) {
   return Node(first_doc->to_owned());
 }
 
+absl::StatusOr<Node> Load(absl::string_view input) {
+  std::optional<rs_std::StrRef> utf8_input = rs_std::StrRef::FromUtf8(input);
+  if (!utf8_input.has_value()) {
+    return absl::InvalidArgumentError("YAML input is not valid UTF-8");
+  }
+  return Load(*utf8_input);
+}
+
+absl::StatusOr<Node> Load(const char* input) {
+  if (input == nullptr) {
+    return absl::InvalidArgumentError("YAML input is null");
+  }
+  return Load(absl::string_view(input));
+}
+
 rust::YamlOwned ToYaml(int64_t value) {
   return rust::yaml_owned_from_i64(value);
 }
@@ -211,14 +257,15 @@ rust::YamlOwned ToYaml(bool value) {
   return rust::yaml_owned_from_bool(value);
 }
 rust::YamlOwned ToYaml(const char* value) {
-  // Ideally, we want to use `rs_std::StrRef` at the function API to avoid
-  // using FromUtf8Unchecked but the compiler does not prefer the user-defined
-  // over the`bool` (built-in) conversion.
-  //
-  // So we have to use char* to provide exact match for string literals
-  return rust::yaml_owned_from_str(rs_std::StrRef::FromUtf8Unchecked(
-      // Check for nullptr before passing into rust
-      ABSL_DIE_IF_NULL(value)));
+  // Ideally, we would accept `rs_std::StrRef` directly, but the compiler
+  // prefers the built-in `const char*` -> `bool` conversion over a
+  // user-defined conversion to `rs_std::StrRef`. Using `const char*` provides
+  // an exact match for string literals, and we validate non-null and UTF-8
+  // before crossing into Rust.
+  std::optional<rs_std::StrRef> utf8_value =
+      rs_std::StrRef::FromUtf8(ABSL_DIE_IF_NULL(value));
+  ABSL_CHECK(utf8_value.has_value()) << "ToYaml input must be valid UTF-8";
+  return rust::yaml_owned_from_str(*utf8_value);
 }
 
 }  // namespace security::yaml
