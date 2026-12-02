@@ -7,14 +7,14 @@
 #include <variant>
 
 #include "crubit_helpers/string_conversions.h"
-#include "quick_reader.h"
-#include "crubit/rust.h"
 #include "absl/functional/overload.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "support/rs_std/slice_ref.h"
+#include "quick_reader.h"
+#include "crubit/rust.h"
 
 namespace security::xml {
 

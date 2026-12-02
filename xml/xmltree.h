@@ -1,5 +1,5 @@
-#ifndef SECURITY_XML_XMLTREE_H_
-#define SECURITY_XML_XMLTREE_H_
+#ifndef SAFE_BINDINGS_XML_XMLTREE_H_
+#define SAFE_BINDINGS_XML_XMLTREE_H_
 
 #include <cstddef>
 #include <optional>
@@ -7,10 +7,10 @@
 #include <utility>
 #include <vector>
 
-#include "crubit/rust.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "crubit/rust.h"
 
 namespace security::xml {
 
@@ -297,4 +297,4 @@ class XmlDocument {
 
 }  // namespace security::xml
 
-#endif  // SECURITY_XML_XMLTREE_H_
+#endif  // SAFE_BINDINGS_XML_XMLTREE_H_

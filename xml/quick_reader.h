@@ -1,5 +1,5 @@
-#ifndef SECURITY_XML_QUICK_READER_H_
-#define SECURITY_XML_QUICK_READER_H_
+#ifndef SAFE_BINDINGS_XML_QUICK_READER_H_
+#define SAFE_BINDINGS_XML_QUICK_READER_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +19,6 @@ template <typename T>
 using IntoDeserializer = ::serde_core::de::IntoDeserializer<T>;
 }
 
-#include "crubit/rust.h"
 #include "absl/base/attributes.h"
 #include "absl/base/macros.h"
 #include "absl/base/nullability.h"
@@ -27,6 +26,7 @@ using IntoDeserializer = ::serde_core::de::IntoDeserializer<T>;
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "support/rs_std/vec.h"
+#include "crubit/rust.h"
 
 namespace security::xml {
 
@@ -414,4 +414,4 @@ std::string DescribeEvent(QuickReader::Event& event);
 
 }  // namespace security::xml
 
-#endif  // SECURITY_XML_QUICK_READER_H_
+#endif  // SAFE_BINDINGS_XML_QUICK_READER_H_

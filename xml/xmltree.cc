@@ -7,7 +7,6 @@
 #include <utility>
 #include <vector>
 
-#include "crubit/rust.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -20,6 +19,7 @@
 #include "crubit/std.h"
 #include "support/rs_std/slice_ref.h"
 #include "support/rs_std/str_ref.h"
+#include "crubit/rust.h"
 
 namespace security::xml {
 

@@ -9,7 +9,6 @@
 #include <variant>
 
 #include "crubit_helpers/string_conversions.h"
-#include "crubit/rust.h"
 #include "absl/base/attributes.h"
 #include "absl/functional/function_ref.h"
 #include "absl/functional/overload.h"
@@ -23,6 +22,7 @@
 #include "support/rs_std/result.h"
 #include "support/rs_std/str_ref.h"
 #include "support/rs_std/vec.h"
+#include "crubit/rust.h"
 
 namespace security::xml {
 
