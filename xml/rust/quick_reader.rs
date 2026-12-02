@@ -521,6 +521,21 @@ impl<'a> Reader<'a> {
 
 /// A Crubit-understandable wrapper around the two readers from
 /// https://docs.rs/quick-xml/latest/quick_xml/reader/index.html.
+///
+/// # FFI Lifetime and Aliasing Invariant
+///
+/// `QuickReader<'a>` and any [`XmlEvent<'a>`](XmlEvent) or [`Attributes<'a>`](Attributes) derived
+/// from it borrow the input slice `source: &'a str` passed to [`Self::create`] or
+/// [`Self::create_with_config`]. Because Crubit does not enforce Rust borrow lifetimes across the
+/// C++ FFI boundary, C++ callers must guarantee that the backing memory of `source` stays valid,
+/// unmoved (including no small-string-optimization relocation), and unmutated (no mutable aliasing)
+/// for the entire lifetime of the returned `QuickReader<'a>` and any derived events or attribute
+/// iterators.
+///
+/// The C++ wrapper (`security::xml::QuickReader`) enforces this automatically for
+/// `CreateOwning*` by owning a heap-allocated `std::unique_ptr<const std::string>` dropped after
+/// this Rust reader, and via explicit caller preconditions for `CreateBorrowing*`.
+///
 /// NOTE: b/259749095 - Use the `quick_xml` type directly, once generics is supported by Crubit.
 pub struct QuickReader<'a> {
     reader: Reader<'a>,
@@ -610,7 +625,12 @@ impl<'a> QuickReader<'a> {
         }
     }
 
-    /// Creates a new, explicitly configured, reader, reading from the given string.
+    /// Creates a new, explicitly configured, reader borrowing from `source`.
+    ///
+    /// Across C++ FFI, the caller must ensure the backing memory of `source` stays valid, unmoved
+    /// (including no small-string-optimization relocation), and unmutated (no mutable aliasing)
+    /// for the entire lifetime of the returned `QuickReader<'a>` and any `XmlEvent<'a>` /
+    /// `Attributes<'a>` derived from it.
     pub fn create_with_config(source: &'a str, config: ReaderConfig) -> Result<Self, XmlError> {
         if !source.chars().all(|c| c.is_xml_char()) {
             return Err(XmlError::invalid_argument("Illegal XML character"));
@@ -636,7 +656,10 @@ impl<'a> QuickReader<'a> {
         })
     }
 
-    /// Creates a new reader, reading from the given string.
+    /// Creates a new reader with default configuration, borrowing from `source`.
+    ///
+    /// See [`Self::create_with_config`] for the FFI lifetime and no-mutable-aliasing invariant on
+    /// `source`.
     pub fn create(source: &'a str) -> Result<Self, XmlError> {
         Self::create_with_config(source, ReaderConfig::default())
     }

@@ -21,6 +21,7 @@ using IntoDeserializer = ::serde_core::de::IntoDeserializer<T>;
 
 #include "crubit/rust.h"
 #include "absl/base/attributes.h"
+#include "absl/base/macros.h"
 #include "absl/base/nullability.h"
 #include "absl/log/die_if_null.h"
 #include "absl/status/statusor.h"
@@ -74,12 +75,44 @@ class QuickReader {
   class Attribute;
   class Attributes;
 
+  // Creates a QuickReader that takes ownership of `xml`. Prefer these factories
+  // unless zero-copy borrowing is needed; moving a heap-allocated `std::string`
+  // avoids copying its contents.
+  static absl::StatusOr<QuickReader> CreateOwning(std::string xml);
+  static absl::StatusOr<QuickReader> CreateOwningWithConfig(std::string xml,
+                                                            Config config);
+
   // WARNING: `xml` is borrowed, not copied. The underlying XML buffer must
-  // outlive the QuickReader instance and any events returned by it.
-  static absl::StatusOr<QuickReader> Create(
+  // outlive the QuickReader instance and any events returned by it, and must
+  // not be mutated while the QuickReader or any derived events are alive.
+  static absl::StatusOr<QuickReader> CreateBorrowing(
       absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND);
-  static absl::StatusOr<QuickReader> CreateWithConfig(
+  static absl::StatusOr<QuickReader> CreateBorrowingWithConfig(
       absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND, Config config);
+
+  // Deprecated aliases for CreateBorrowing / CreateBorrowingWithConfig. New
+  // callers should use CreateOwning* unless zero-copy borrowing is required, in
+  // which case they should call CreateBorrowing* explicitly.
+  [[deprecated(
+      "Prefer CreateOwning(); use CreateBorrowing() only if you cannot move "
+      "the string in and need to avoid a copy.")]]  //
+  ABSL_REFACTOR_INLINE static absl::StatusOr<QuickReader> Create(
+      absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+    return CreateBorrowing(xml);
+  }
+  [[deprecated(
+      "Prefer CreateOwningWithConfig(); use CreateBorrowingWithConfig() only "
+      "if you cannot move the string in and need to avoid a copy.")]]
+  ABSL_REFACTOR_INLINE static absl::StatusOr<QuickReader> CreateWithConfig(
+      absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND, Config config) {
+    return CreateBorrowingWithConfig(xml, config);
+  }
+
+  QuickReader(const QuickReader&) = delete;
+  QuickReader& operator=(const QuickReader&) = delete;
+  QuickReader(QuickReader&&) noexcept = default;
+  QuickReader& operator=(QuickReader&& other) noexcept;
+  ~QuickReader() = default;
 
   // Provides the next event. When the parsing is complete, returns `Eof` and
   // keeps returning that afterwards.
@@ -104,7 +137,7 @@ class QuickReader {
   // outlive the Event or the next NextEvent() call.
   absl::StatusOr<Event> NextEvent() ABSL_ATTRIBUTE_LIFETIME_BOUND;
 
-  // Byte offsets [begin, end) into the `xml` passed to Create().
+  // Byte offsets [begin, end) into the input XML.
   struct Span {
     size_t begin;
     size_t end;
@@ -123,10 +156,22 @@ class QuickReader {
   size_t LastErrorPosition() const;
 
  private:
-  explicit QuickReader(absl::string_view xml,
-                       std::unique_ptr<rust::QuickReader> reader)
-      : xml_(xml), reader_(ABSL_DIE_IF_NULL(std::move(reader))) {}
+  static absl::StatusOr<QuickReader> CreateInternal(
+      std::unique_ptr<const std::string> owned_xml, absl::string_view xml,
+      Config config);
 
+  QuickReader(std::unique_ptr<const std::string> owned_xml,
+              absl::string_view xml,
+              std::unique_ptr<rust::QuickReader> reader)
+      : owned_xml_(std::move(owned_xml)),
+        xml_(xml),
+        reader_(ABSL_DIE_IF_NULL(std::move(reader))) {}
+
+  // Declared before `reader_` so that destruction drops `reader_` before
+  // freeing the backing XML buffer. Null when created via `CreateBorrowing*`.
+  // Heap-allocated in a `unique_ptr` so small-string-optimization buffers do
+  // not relocate when `QuickReader` is moved.
+  std::unique_ptr<const std::string> owned_xml_;
   absl::string_view xml_;
   std::unique_ptr<rust::QuickReader> reader_;
 };
@@ -304,11 +349,15 @@ struct QuickReader::Start {
   // `xml_substrings` option was enabled.
   //
   // Lifetime differs from other views in this header: these point into the
-  // buffer the caller passed to Create(), not into reader state, so they are
-  // NOT invalidated by the next NextEvent(). They are valid for exactly as
-  // long as that input buffer is. Being plain data members, they carry no
-  // ref-qualification or LIFETIME_BOUND guard at all; nothing here is checked
-  // at compile time.
+  // underlying XML buffer rather than into per-event caches, so they are NOT
+  // invalidated by the next NextEvent(). When created via `CreateBorrowing*`
+  // (or `Create*`), they point into the caller's input buffer and stay valid
+  // for as long as that buffer remains alive and unmutated. When created via
+  // `CreateOwning*`, they point into the `QuickReader`'s owned buffer and stay
+  // valid across `NextEvent()` and moves of the `QuickReader`, but dangle once
+  // the `QuickReader` is destroyed or move-assigned over. Being plain data
+  // members, they carry no ref-qualification or LIFETIME_BOUND guard at all;
+  // nothing here is checked at compile time.
   std::optional<absl::string_view> inner_xml;
   std::optional<absl::string_view> outer_xml;
   bool self_closing;

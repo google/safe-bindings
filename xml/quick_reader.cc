@@ -19,6 +19,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/str_ref.h"
 #include "support/rs_std/vec.h"
@@ -173,20 +174,23 @@ bool QuickReader::Name::LocalNameValid() const {
 
 bool QuickReader::Name::PrefixValid() const { return event_.prefix_valid; }
 
-absl::StatusOr<QuickReader> QuickReader::Create(
-    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND) {
-  ASSIGN_OR_RETURN(rs_std::StrRef str_ref, ToStrRef(xml));
-  rs_std::Result<rust::QuickReader, rust::XmlError> reader =
-      rust::QuickReader::create(std::move(str_ref));
-  if (!reader.has_value()) {
-    return XmlErrorToStatus(std::move(reader).err());
+QuickReader& QuickReader::operator=(QuickReader&& other) noexcept {
+  if (this == &other) {
+    return *this;
   }
-  return QuickReader(xml, std::make_unique<rust::QuickReader>(
-                              std::move(reader).value()));
+  // Drop `reader_` before replacing `owned_xml_`, because `reader_` borrows a
+  // `&str` into `*owned_xml_` when created with `CreateOwning*`.
+  reader_.reset();
+  owned_xml_ = std::move(other.owned_xml_);
+  xml_ = other.xml_;
+  reader_ = std::move(other.reader_);
+  other.xml_ = absl::string_view();
+  return *this;
 }
 
-absl::StatusOr<QuickReader> QuickReader::CreateWithConfig(
-    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND, Config config) {
+absl::StatusOr<QuickReader> QuickReader::CreateInternal(
+    std::unique_ptr<const std::string> owned_xml, absl::string_view xml,
+    Config config) {
   ASSIGN_OR_RETURN(rs_std::StrRef str_ref, ToStrRef(xml));
   rs_std::Result<rust::QuickReader, rust::XmlError> reader =
       rust::QuickReader::create_with_config(std::move(str_ref),
@@ -194,8 +198,30 @@ absl::StatusOr<QuickReader> QuickReader::CreateWithConfig(
   if (!reader.has_value()) {
     return XmlErrorToStatus(std::move(reader).err());
   }
-  return QuickReader(xml, std::make_unique<rust::QuickReader>(
-                              std::move(reader).value()));
+  return QuickReader(
+      std::move(owned_xml), xml,
+      std::make_unique<rust::QuickReader>(std::move(reader).value()));
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateOwning(std::string xml) {
+  return CreateOwningWithConfig(std::move(xml), Config{});
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateOwningWithConfig(std::string xml,
+                                                                Config config) {
+  auto owned_xml = std::make_unique<const std::string>(std::move(xml));
+  absl::string_view xml_view = *owned_xml;
+  return CreateInternal(std::move(owned_xml), xml_view, config);
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateBorrowing(
+    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  return CreateBorrowingWithConfig(xml, Config{});
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateBorrowingWithConfig(
+    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND, Config config) {
+  return CreateInternal(/*owned_xml=*/nullptr, xml, config);
 }
 
 absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
