@@ -273,6 +273,7 @@ class JxlDecoder final {
   bool HasMoreFrames() const;
 
  private:
+
   jxl_bridge_rs::decoder::JxlBridgeDecoder decoder_;
 };
 

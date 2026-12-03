@@ -92,6 +92,23 @@ fn precondition_status(msg: &str) -> Status {
     status::err(status::failed_precondition(msg))
 }
 
+/// Formats a caught panic payload into a diagnostic message.
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+/// Returns the error for any call on a decoder that previously panicked. Also
+/// usable as a `Status`, which is `StatusOr<()>`.
+fn poisoned_err<T>() -> StatusOr<T> {
+    status::err(status::internal("Decoder is poisoned after a previous panic"))
+}
+
 /// Tracks which decoding state the bridge is currently in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecoderState {
@@ -103,6 +120,8 @@ enum DecoderState {
     FrameHeaderDecoded,
     /// All frames have been decoded.
     Done,
+    /// The inner decoder panicked and may be in an inconsistent state.
+    Poisoned,
 }
 
 /// Stateful JXL decoder handle.
@@ -184,6 +203,41 @@ impl JxlBridgeDecoder {
         }
     }
 
+    /// Runs `f` inside `catch_unwind` so a panic inside `jxl-rs` cannot unwind
+    /// across the Crubit `extern "C"` FFI boundary and abort the host process.
+    /// On panic, the decoder is marked `Poisoned` and `INTERNAL` is returned.
+    ///
+    /// This does not cover every abort: a panic raised while unwinding (for
+    /// example from a `Drop` impl in `jxl-rs`), allocation failure and stack
+    /// overflow still abort the process.
+    fn catch_panic_status_or<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> StatusOr<T>,
+    ) -> StatusOr<T> {
+        if self.state == DecoderState::Poisoned {
+            return poisoned_err();
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(res) => res,
+            Err(payload) => {
+                self.state = DecoderState::Poisoned;
+                let msg = format_panic_payload(payload);
+                // This error message must start with "Rust panic caught in jxl_bridge",
+                // which the C++ wrapper matches on to identify caught panics.
+                status::err(status::internal(format!("Rust panic caught in jxl_bridge: {msg}")))
+            }
+        }
+    }
+
+    /// Panics inside the same `catch_unwind` wrapper as the decoding entry points.
+    ///
+    /// Test-only: this exists so that C++ tests can send a panic through the real
+    /// Crubit thunk. Never call it in production code.
+    #[doc(hidden)]
+    pub fn panic_for_testing(&mut self) -> Status {
+        self.catch_panic_status_or(|_| panic!("panic_for_testing"))
+    }
+
     /// Decodes the image header from the provided input data.
     ///
     /// Returns the feed state result and the number of bytes consumed. The caller should advance
@@ -192,6 +246,10 @@ impl JxlBridgeDecoder {
     /// - `HeaderReady`: header parsed, call `basic_info()` and `set_pixel_layout()`.
     /// - `NeedsMoreInput`: provide more data and call again.
     pub fn decode_header(&mut self, data: &[u8]) -> StatusOr<JxlBridgeProcessResult> {
+        self.catch_panic_status_or(|this| this.decode_header_inner(data))
+    }
+
+    fn decode_header_inner(&mut self, data: &[u8]) -> StatusOr<JxlBridgeProcessResult> {
         if self.state == DecoderState::HeaderDecoded {
             // Header already decoded.
             return status::ok(JxlBridgeProcessResult {
@@ -247,6 +305,10 @@ impl JxlBridgeDecoder {
     /// - `NeedsMoreInput`: provide more data and call again.
     /// - `FrameHeaderReady`: frame header parsed, call `frame_header()`.
     pub fn decode_frame_header(&mut self, data: &[u8]) -> StatusOr<JxlBridgeProcessResult> {
+        self.catch_panic_status_or(|this| this.decode_frame_header_inner(data))
+    }
+
+    fn decode_frame_header_inner(&mut self, data: &[u8]) -> StatusOr<JxlBridgeProcessResult> {
         if self.pixel_format.is_none() {
             return precondition_err("set_pixel_layout must be called before decode_frame_header");
         }
@@ -308,7 +370,10 @@ impl JxlBridgeDecoder {
     ) -> StatusOr<JxlBridgeProcessResult> {
         // Which method decodes a frame is fixed by how the pixel layout was set, whatever the
         // image contains, so that a mismatch fails on every image and not only on those with
-        // extra channels.
+        // extra channels. A poisoned decoder reports that first.
+        if self.state == DecoderState::Poisoned {
+            return poisoned_err();
+        }
         if self.pixel_format.is_some() && self.decodes_extra_channels {
             return precondition_err(
                 "The pixel layout was set with set_pixel_layout_with_extra_channels; decode \
@@ -334,6 +399,9 @@ impl JxlBridgeDecoder {
         output: &mut [u8],
         extra_output: &mut [u8],
     ) -> StatusOr<JxlBridgeProcessResult> {
+        if self.state == DecoderState::Poisoned {
+            return poisoned_err();
+        }
         if self.pixel_format.is_some() && !self.decodes_extra_channels {
             return precondition_err(
                 "The pixel layout was not set with set_pixel_layout_with_extra_channels; decode \
@@ -344,6 +412,15 @@ impl JxlBridgeDecoder {
     }
 
     fn decode_frame_impl(
+        &mut self,
+        data: &[u8],
+        output: &mut [u8],
+        extra_output: &mut [u8],
+    ) -> StatusOr<JxlBridgeProcessResult> {
+        self.catch_panic_status_or(|this| this.decode_frame_inner(data, output, extra_output))
+    }
+
+    fn decode_frame_inner(
         &mut self,
         data: &[u8],
         output: &mut [u8],
@@ -370,7 +447,7 @@ impl JxlBridgeDecoder {
         let image_size = jxl_info.size;
 
         // Drive through frame header if needed, then decode the frame.
-        let header_result = self.decode_frame_header(data)?;
+        let header_result = self.decode_frame_header_inner(data)?;
         let header_consumed = header_result.consumed;
         if header_result.status == JxlBridgeFeedResult::NeedsMoreInput {
             return status::ok(header_result);
@@ -478,6 +555,9 @@ impl JxlBridgeDecoder {
     /// Must be called after `decode_header` has successfully parsed the image header
     /// (`HeaderReady`).
     pub fn basic_info(&self) -> StatusOr<JxlBridgeBasicInfo> {
+        if self.state == DecoderState::Poisoned {
+            return poisoned_err();
+        }
         match &self.basic_info {
             Some(info) => status::ok(info.clone()),
             None => precondition_err("Header has not been decoded yet; call decode_header first"),
@@ -494,6 +574,10 @@ impl JxlBridgeDecoder {
     /// Returns an empty profile if the output color encoding has no ICC representation. The result
     /// is cached until the pixel layout changes.
     pub fn icc_profile(&mut self) -> StatusOr<vector<u8>> {
+        self.catch_panic_status_or(|this| this.icc_profile_inner())
+    }
+
+    fn icc_profile_inner(&mut self) -> StatusOr<vector<u8>> {
         if self.icc_profile.is_empty() {
             let profile = self.decoder.output_color_profile().ok_or_else(|| {
                 status::failed_precondition(
@@ -551,6 +635,17 @@ impl JxlBridgeDecoder {
     }
 
     fn set_pixel_layout_impl(
+        &mut self,
+        channel_layout: JxlBridgeChannelLayout,
+        sample_format: JxlBridgeSampleFormat,
+        decode_extra_channels: bool,
+    ) -> Status {
+        self.catch_panic_status_or(|this| {
+            this.set_pixel_layout_inner(channel_layout, sample_format, decode_extra_channels)
+        })
+    }
+
+    fn set_pixel_layout_inner(
         &mut self,
         channel_layout: JxlBridgeChannelLayout,
         sample_format: JxlBridgeSampleFormat,
@@ -616,7 +711,7 @@ impl JxlBridgeDecoder {
     /// Returns `true` if there are more frames left to decode in the image.
     #[must_use]
     pub fn has_more_frames(&self) -> bool {
-        self.state != DecoderState::Done
+        !matches!(self.state, DecoderState::Done | DecoderState::Poisoned)
     }
 
     /// Returns the frame header for the next frame to be decoded.
@@ -627,6 +722,9 @@ impl JxlBridgeDecoder {
     /// The returned header is cached; calling this multiple times returns
     /// the same result.
     pub fn frame_header(&self) -> StatusOr<JxlBridgeFrameHeader> {
+        if self.state == DecoderState::Poisoned {
+            return poisoned_err();
+        }
         match &self.frame_header {
             Some(fh) => status::ok(fh.clone()),
             None => precondition_err(
@@ -641,5 +739,102 @@ impl JxlBridgeDecoder {
 /// Returns true for both bare codestream and container formats.
 #[must_use]
 pub fn has_jxl_signature(data: &[u8]) -> bool {
-    matches!(jxl::api::check_signature(data), JxlSignature::Codestream | JxlSignature::Container)
+    // A panic in the signature check is deliberately mapped to `false` without logging: it means
+    // the data is not a usable JXL stream, which is what `false` reports, and there is no decoder
+    // to poison.
+    std::panic::catch_unwind(|| {
+        matches!(
+            jxl::api::check_signature(data),
+            JxlSignature::Codestream | JxlSignature::Container
+        )
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catch_panic_status_or_maps_str_panic_to_internal_and_poisons_decoder() {
+        let mut decoder = JxlBridgeDecoder::new();
+        let err = decoder
+            .catch_panic_status_or::<JxlBridgeProcessResult>(|_| panic!("boom str"))
+            .unwrap_err();
+        assert_eq!(err.code(), status::StatusCode::INTERNAL);
+        assert!(err.message().contains("Rust panic caught in jxl_bridge: boom str"));
+        assert!(!decoder.has_more_frames());
+
+        // Subsequent calls on the poisoned decoder must fail cleanly with INTERNAL.
+        assert_eq!(decoder.decode_header(&[]).unwrap_err().code(), status::StatusCode::INTERNAL);
+        assert_eq!(
+            decoder.decode_frame_header(&[]).unwrap_err().code(),
+            status::StatusCode::INTERNAL
+        );
+        assert_eq!(
+            decoder.decode_frame(&[], &mut []).unwrap_err().code(),
+            status::StatusCode::INTERNAL
+        );
+        assert_eq!(
+            decoder
+                .set_pixel_layout(JxlBridgeChannelLayout::Rgb, JxlBridgeDataType::U8)
+                .unwrap_err()
+                .code(),
+            status::StatusCode::INTERNAL
+        );
+        assert_eq!(decoder.icc_profile().unwrap_err().code(), status::StatusCode::INTERNAL);
+        assert_eq!(decoder.basic_info().unwrap_err().code(), status::StatusCode::INTERNAL);
+        assert_eq!(decoder.frame_header().unwrap_err().code(), status::StatusCode::INTERNAL);
+    }
+
+    #[test]
+    fn catch_panic_status_or_maps_formatted_string_panic_to_internal_and_poisons_decoder() {
+        let mut decoder = JxlBridgeDecoder::new();
+        let err = decoder.catch_panic_status_or::<()>(|_| panic!("boom {}", 42)).unwrap_err();
+        assert_eq!(err.code(), status::StatusCode::INTERNAL);
+        assert!(err.message().contains("Rust panic caught in jxl_bridge: boom 42"));
+        assert!(!decoder.has_more_frames());
+    }
+
+    #[test]
+    fn catch_panic_status_or_reports_non_string_payload() {
+        let mut decoder = JxlBridgeDecoder::new();
+        let err =
+            decoder.catch_panic_status_or::<()>(|_| std::panic::panic_any(42_i32)).unwrap_err();
+        assert_eq!(err.code(), status::StatusCode::INTERNAL);
+        assert!(err.message().contains("Rust panic caught in jxl_bridge: unknown panic payload"));
+        assert!(!decoder.has_more_frames());
+    }
+
+    #[test]
+    fn panic_for_testing_poisons_decoder() {
+        let mut decoder = JxlBridgeDecoder::new();
+        let err = decoder.panic_for_testing().unwrap_err();
+        assert_eq!(err.code(), status::StatusCode::INTERNAL);
+        assert!(err.message().contains("Rust panic caught in jxl_bridge: panic_for_testing"));
+        let err = decoder.panic_for_testing().unwrap_err();
+        assert_eq!(err.code(), status::StatusCode::INTERNAL);
+        assert!(err.message().contains("Decoder is poisoned after a previous panic"));
+    }
+
+    #[test]
+    fn poisoned_check_precedes_extra_channels_precondition() {
+        for decodes_extra_channels in [false, true] {
+            let mut decoder = JxlBridgeDecoder::new();
+            decoder.pixel_format = Some(types::build_pixel_format(
+                &JxlBridgeChannelLayout::Rgb,
+                &JxlBridgeSampleFormat::new(JxlBridgeDataType::U8),
+                0,
+                decodes_extra_channels,
+            ));
+            decoder.decodes_extra_channels = decodes_extra_channels;
+            let _ = decoder.panic_for_testing();
+            let err = decoder.decode_frame(&[], &mut []).unwrap_err();
+            assert_eq!(err.code(), status::StatusCode::INTERNAL);
+            assert!(err.message().contains("Decoder is poisoned after a previous panic"));
+            let err = decoder.decode_frame_with_extra_channels(&[], &mut [], &mut []).unwrap_err();
+            assert_eq!(err.code(), status::StatusCode::INTERNAL);
+            assert!(err.message().contains("Decoder is poisoned after a previous panic"));
+        }
+    }
 }
