@@ -101,6 +101,45 @@ fn normalize_whitespace(input: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// Fast byte-level check matching `source.chars().all(|c| c.is_xml_char())`.
+///
+/// Because `source` is valid UTF-8 (so surrogates cannot appear) and `0xEF` can only appear as a
+/// 3-byte UTF-8 lead byte, the only illegal XML 1.0 characters are control bytes below `0x20`
+/// (other than tab, LF, and CR) and the 3-byte sequences `[0xEF, 0xBF, 0xBE]` (U+FFFE) and
+/// `[0xEF, 0xBF, 0xBF]` (U+FFFF).
+fn is_all_xml_chars(source: &str) -> bool {
+    #[inline(always)]
+    fn is_safe_byte(b: u8) -> bool {
+        ((b >= 0x20) & (b != 0xEF)) | (b == b'\t') | (b == b'\n') | (b == b'\r')
+    }
+
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i + 32 <= bytes.len() {
+        let chunk = &bytes[i..i + 32];
+        if !chunk.iter().fold(true, |acc, &b| acc & is_safe_byte(b)) {
+            for (j, &b) in chunk.iter().enumerate() {
+                if !is_safe_byte(b)
+                    && (b != 0xEF
+                        || matches!(bytes.get(i + j + 1..i + j + 3), Some(&[0xBF, 0xBE | 0xBF])))
+                {
+                    return false;
+                }
+            }
+        }
+        i += 32;
+    }
+    for (j, &b) in bytes[i..].iter().enumerate() {
+        if !is_safe_byte(b)
+            && (b != 0xEF
+                || matches!(bytes.get(i + j + 1..i + j + 3), Some(&[0xBF, 0xBE | 0xBF])))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Computes (local name is valid, prefix is valid) for a given `QName`.
 fn compute_validity(name: &QName) -> (bool, bool) {
     (
@@ -632,7 +671,7 @@ impl<'a> QuickReader<'a> {
     /// for the entire lifetime of the returned `QuickReader<'a>` and any `XmlEvent<'a>` /
     /// `Attributes<'a>` derived from it.
     pub fn create_with_config(source: &'a str, config: ReaderConfig) -> Result<Self, XmlError> {
-        if !source.chars().all(|c| c.is_xml_char()) {
+        if !is_all_xml_chars(source) {
             return Err(XmlError::invalid_argument("Illegal XML character"));
         }
         let ranges = if config.xml_substrings { Some(Self::collect_ranges(source)) } else { None };
