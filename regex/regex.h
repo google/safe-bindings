@@ -170,7 +170,6 @@
 
 #include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "regex_internal.h"
@@ -356,6 +355,8 @@ struct Options {
   bool re2_compatibility = false;
 };
 
+class Arg;
+
 // Represents a compiled regular expression.
 class Regex {
  public:
@@ -527,6 +528,8 @@ class Regex {
   std::string Replacen(absl::string_view text, size_t limit,
                        absl::string_view rewrite) const;
 
+  friend bool ConsumeN(absl::string_view* input, const Regex& regex,
+                       const Arg* const args[], int n);
   friend bool Replace(std::string* str, const Regex& regex,
                       absl::string_view rewrite);
   friend int GlobalReplace(std::string* str, const Regex& regex,
@@ -534,6 +537,11 @@ class Regex {
 
  private:
   explicit Regex(regex_cpp_bindings::Regex inner);
+
+  std::optional<Match> FindAtStart(
+      absl::string_view text ABSL_ATTRIBUTE_LIFETIME_BOUND) const;
+  std::optional<Captures> FindCapturesAtStart(
+      absl::string_view text ABSL_ATTRIBUTE_LIFETIME_BOUND) const;
 
   regex_cpp_bindings::Regex regex_;
 };
@@ -817,22 +825,29 @@ bool PartialMatch(absl::string_view text, const Regex& r, Args&&... args) {
 template <typename... Args>
 bool FullMatch(absl::string_view text, absl::string_view pattern,
                Args&&... args) {
-  // Use \A and \z to anchor to beginning and end of string even in multiline
-  // mode, with an non-capturing group to make sure the anchors work properly
-  // with alternation (e.g. turning 'abc|xyz' into '\Aabc|xyz\z' is wrong).
-  std::string anchored = absl::StrCat("\\A(?:", pattern, ")\\z");
-  return PartialMatch(text, anchored, std::forward<Args>(args)...);
+  absl::StatusOr<Regex> r =
+      Regex::Compile(pattern, {.add_begin_and_end_anchors = true});
+  if (!r.ok()) {
+    return false;
+  }
+  return PartialMatch(text, *r, std::forward<Args>(args)...);
 }
 
 // Matches the pattern to a prefix of the input string and advances the input
 // string view past the match using the array interface.
 inline bool ConsumeN(absl::string_view* input, const Regex& regex,
                      const Arg* const args[], int n) {
-  std::optional<Captures> captures = regex.FindCaptures(*input);
+  if (n < 0) return false;
+  if (n == 0) {
+    std::optional<Match> m = regex.FindAtStart(*input);
+    if (!m) return false;
+    input->remove_prefix(m->End());
+    return true;
+  }
+  std::optional<Captures> captures = regex.FindCapturesAtStart(*input);
   if (!captures) return false;
   std::optional<Match> m = captures->GetMatch();
-  // For Consume, we require the match to be at the beginning of the string.
-  if (m && m->Start() == 0) {
+  if (m) {
     if (static_cast<size_t>(n) > captures->Len() - 1) return false;
     for (int i = 0; i < n; ++i) {
       if (!args[i]->Parse(captures->Get(i + 1))) return false;
@@ -867,13 +882,7 @@ inline bool FindAndConsumeN(absl::string_view* input, const Regex& regex,
 template <typename... Args>
 bool Consume(absl::string_view* input, absl::string_view pattern,
              Args&&... args) {
-  // Use \A to anchor the match at the beginning of the string. This is an
-  // optimization that allows the engine to fail immediately if the first
-  // character doesn't match, instead of scanning the rest of the string.
-  // Note that if multiple alternations could match at the beginning, the
-  // first matching alternation will be picked (leftmost-first matching).
-  std::string anchored = absl::StrCat("\\A(?:", pattern, ")");
-  absl::StatusOr<Regex> r = Regex::Compile(anchored);
+  absl::StatusOr<Regex> r = Regex::Compile(pattern);
   if (!r.ok()) return false;
   return Consume(input, *r, std::forward<Args>(args)...);
 }
@@ -881,10 +890,10 @@ bool Consume(absl::string_view* input, absl::string_view pattern,
 // Like Consume, but takes a pre-compiled Regex.
 template <typename... Args>
 bool Consume(absl::string_view* input, const Regex& r, Args&&... args) {
-  Arg temp_args[] = {MakeArg(std::forward<Args>(args))...};
   if constexpr (sizeof...(args) == 0) {
     return ConsumeN(input, r, nullptr, 0);
   } else {
+    Arg temp_args[] = {MakeArg(std::forward<Args>(args))...};
     return []<size_t... Is>(absl::string_view* input, const Regex& r,
                             Arg* args_array, std::index_sequence<Is...>) {
       const Arg* const ptrs[] = {&args_array[Is]...};

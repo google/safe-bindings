@@ -544,6 +544,18 @@ TEST(RegexTest, FullMatchAlternation) {
   ASSERT_TRUE(FullMatch("abc", "a|abc"));
 }
 
+TEST(RegexTest, FullMatchInvalidPatternAndInlineFlags) {
+  // Invalid patterns must not break out of internal anchor grouping.
+  EXPECT_FALSE(FullMatch("xxb", "a)|(b"));
+  EXPECT_FALSE(FullMatch("axx", "a)|(b"));
+  EXPECT_FALSE(FullMatch("a)", R"(a)\)"));
+
+  // Inline flags and comments in verbose mode work properly.
+  EXPECT_TRUE(FullMatch("ab", "(?x)a b # comment"));
+  EXPECT_TRUE(FullMatch("ABC", "(?i)abc"));
+  EXPECT_FALSE(FullMatch("a\nb", "(?m)^a$"));
+}
+
 TEST(RegexTest, Consume) {
   absl::string_view input = "123 456 789";
   int a = 0;
@@ -560,13 +572,55 @@ TEST(RegexTest, Consume) {
   EXPECT_FALSE(Consume(&input, R"(\d+)", &a));
   EXPECT_THAT(input, Eq("prefix 123"));
 
-  // Match with Regex object.
+  // Match with Regex object (with and without capture args).
   input = "123 456";
   absl::StatusOr<Regex> r = Regex::Compile(R"((\d+))");
   ASSERT_THAT(r, IsOk());
   ASSERT_TRUE(Consume(&input, *r, &a));
   EXPECT_THAT(a, Eq(123));
   EXPECT_THAT(input, Eq(" 456"));
+
+  input = "123 456";
+  ASSERT_TRUE(Consume(&input, *r));
+  EXPECT_THAT(input, Eq(" 456"));
+  EXPECT_FALSE(Consume(&input, *r));
+  EXPECT_THAT(input, Eq(" 456"));
+
+  // Invalid patterns must not break out of internal anchor grouping.
+  input = "bcd";
+  EXPECT_FALSE(Consume(&input, "a)|(b"));
+  EXPECT_THAT(input, Eq("bcd"));
+  input = "a)x";
+  EXPECT_FALSE(Consume(&input, R"(a)\)"));
+  EXPECT_THAT(input, Eq("a)x"));
+
+  // Inline verbose comments and multiline ^ respect start-of-input anchoring.
+  input = "abc";
+  EXPECT_TRUE(Consume(&input, "(?x)a b # comment"));
+  EXPECT_THAT(input, Eq("c"));
+  input = "\nfoo";
+  EXPECT_FALSE(Consume(&input, "(?m)^foo"));
+  EXPECT_THAT(input, Eq("\nfoo"));
+  absl::StatusOr<Regex> ml = Regex::Compile("(?m)^foo");
+  ASSERT_THAT(ml, IsOk());
+  EXPECT_FALSE(Consume(&input, *ml));
+  EXPECT_THAT(input, Eq("\nfoo"));
+
+  // Empty match at start succeeds without advancing.
+  absl::StatusOr<Regex> empty = Regex::Compile("a*");
+  ASSERT_THAT(empty, IsOk());
+  input = "bbb";
+  EXPECT_TRUE(Consume(&input, *empty));
+  EXPECT_THAT(input, Eq("bbb"));
+
+  // Failed capture conversion or negative arg count leaves input unchanged.
+  input = "abc";
+  absl::StatusOr<Regex> word = Regex::Compile(R"((\w+))");
+  ASSERT_THAT(word, IsOk());
+  EXPECT_FALSE(Consume(&input, *word, &a));
+  EXPECT_THAT(input, Eq("abc"));
+  EXPECT_FALSE(ConsumeN(&input, *word, nullptr, -1));
+  EXPECT_THAT(input, Eq("abc"));
 }
 
 TEST(RegexTest, ConsumeAlternation) {
