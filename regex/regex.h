@@ -636,6 +636,7 @@ class Arg {
 
   // Template constructor for raw pointers of supported types.
   template <typename T>
+    requires internal::is_supported_capture_v<T>
   explicit Arg(T* ptr) : ptr_(ptr), parser_(InternalParse<T, 10>) {}
 
   // Parses the match `m` and stores the result in the pointed-to object.
@@ -662,34 +663,34 @@ class Arg {
         return true;
       }
       return false;
-    }
+    } else {
+      T* dest = static_cast<T*>(ptr);
 
-    T* dest = static_cast<T*>(ptr);
+      if (!match.has_value()) {
+        // RE2 treats non-matched string captures in a special way: "an optional
+        // sub-pattern that does not exist in the matched string is assigned the
+        // null string" (http://google3/third_party/re2/re2.h;l=454;rcl=899034878)
+        if constexpr (std::is_same_v<T, std::string>) {
+          dest->clear();
+          return true;
+        } else if constexpr (std::is_same_v<T, absl::string_view>) {
+          *dest = absl::string_view();
+          return true;
+        } else {
+          return false;
+        }
+      }
 
-    if (!match.has_value()) {
-      // RE2 treats non-matched string captures in a special way: "an optional
-      // sub-pattern that does not exist in the matched string is assigned the
-      // null string" (http://google3/third_party/re2/re2.h;l=454;rcl=899034878)
       if constexpr (std::is_same_v<T, std::string>) {
-        dest->clear();
+        dest->assign(match->AsStr());
         return true;
       } else if constexpr (std::is_same_v<T, absl::string_view>) {
-        *dest = absl::string_view();
+        *dest = match->AsStr();
         return true;
       } else {
-        return false;
+        // For numeric types, we use the internal::ParseNumeric template.
+        return internal::ParseNumeric<Radix, T>(*match, dest);
       }
-    }
-
-    if constexpr (std::is_same_v<T, std::string>) {
-      dest->assign(match->AsStr());
-      return true;
-    } else if constexpr (std::is_same_v<T, absl::string_view>) {
-      *dest = match->AsStr();
-      return true;
-    } else {
-      // For numeric types, we use the internal::ParseNumeric template.
-      return internal::ParseNumeric<Radix, T>(*match, dest);
     }
   }
 
@@ -698,15 +699,19 @@ class Arg {
 
   // Friends for the Hex/Octal/CRadix helpers to access InternalParse.
   template <typename T>
+    requires internal::is_supported_radix_target_v<T>
   friend Arg Hex(T* ptr);
   template <typename T>
+    requires internal::is_supported_radix_target_v<T>
   friend Arg Octal(T* ptr);
   template <typename T>
+    requires internal::is_supported_radix_target_v<T>
   friend Arg CRadix(T* ptr);
 };
 
 // Helper function to create an Arg for a pointer to T.
 template <typename T>
+  requires internal::is_supported_capture_v<T>
 Arg MakeArg(T* ptr) {
   return Arg(ptr);
 }
@@ -719,32 +724,23 @@ inline Arg MakeArg(std::nullptr_t) { return Arg(nullptr); }
 
 // Interprets a numeric capture as a hexadecimal number.
 template <typename T>
+  requires internal::is_supported_radix_target_v<T>
 Arg Hex(T* ptr) {
-  if constexpr (std::is_integral_v<T>) {
-    return Arg(ptr, Arg::InternalParse<T, 16>);
-  } else {
-    return Arg(nullptr);
-  }
+  return Arg(ptr, Arg::InternalParse<T, 16>);
 }
 
 // Interprets a numeric capture as a C-style number (0x for hex, 0 for octal).
 template <typename T>
+  requires internal::is_supported_radix_target_v<T>
 Arg CRadix(T* ptr) {
-  if constexpr (std::is_integral_v<T>) {
-    return Arg(ptr, Arg::InternalParse<T, 0>);
-  } else {
-    return Arg(nullptr);
-  }
+  return Arg(ptr, Arg::InternalParse<T, 0>);
 }
 
 // Interprets a numeric capture as an octal number.
 template <typename T>
+  requires internal::is_supported_radix_target_v<T>
 Arg Octal(T* ptr) {
-  if constexpr (std::is_integral_v<T>) {
-    return Arg(ptr, Arg::InternalParse<T, 8>);
-  } else {
-    return Arg(nullptr);
-  }
+  return Arg(ptr, Arg::InternalParse<T, 8>);
 }
 
 // Matches `r` against `text` and stores captures in the given Args.
@@ -947,68 +943,45 @@ namespace internal {
 // Implementation of ParseNumeric. It must be after Match is fully defined.
 template <int Radix, typename T>
 bool ParseNumeric(const Match& match, T* dest) {
-  if constexpr (std::is_same_v<T, int8_t>) {
-    auto res = match.Inner().parse_as_i8(Radix);
+  auto assign = [dest](auto res) -> bool {
     if (res.has_value()) {
-      *dest = std::move(res).value();
+      *dest = static_cast<T>(std::move(res).value());
       return true;
     }
-  } else if constexpr (std::is_same_v<T, uint8_t>) {
-    auto res = match.Inner().parse_as_u8(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
+    return false;
+  };
+
+  if constexpr (is_standard_integer_v<T> && std::is_signed_v<T>) {
+    if constexpr (sizeof(T) == sizeof(int8_t)) {
+      return assign(match.Inner().parse_as_i8(Radix));
+    } else if constexpr (sizeof(T) == sizeof(int16_t)) {
+      return assign(match.Inner().parse_as_i16(Radix));
+    } else if constexpr (sizeof(T) == sizeof(int32_t)) {
+      return assign(match.Inner().parse_as_i32(Radix));
+    } else if constexpr (sizeof(T) == sizeof(int64_t)) {
+      return assign(match.Inner().parse_as_i64(Radix));
+    } else {
+      static_assert(kAlwaysFalse<T>, "Unsupported signed integer width");
     }
-  } else if constexpr (std::is_same_v<T, int16_t>) {
-    auto res = match.Inner().parse_as_i16(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, uint16_t>) {
-    auto res = match.Inner().parse_as_u16(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, int32_t>) {
-    auto res = match.Inner().parse_as_i32(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, uint32_t>) {
-    auto res = match.Inner().parse_as_u32(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, int64_t>) {
-    auto res = match.Inner().parse_as_i64(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, uint64_t>) {
-    auto res = match.Inner().parse_as_u64(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
+  } else if constexpr (is_standard_integer_v<T> && std::is_unsigned_v<T>) {
+    if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      return assign(match.Inner().parse_as_u8(Radix));
+    } else if constexpr (sizeof(T) == sizeof(uint16_t)) {
+      return assign(match.Inner().parse_as_u16(Radix));
+    } else if constexpr (sizeof(T) == sizeof(uint32_t)) {
+      return assign(match.Inner().parse_as_u32(Radix));
+    } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+      return assign(match.Inner().parse_as_u64(Radix));
+    } else {
+      static_assert(kAlwaysFalse<T>, "Unsupported unsigned integer width");
     }
   } else if constexpr (std::is_same_v<T, float>) {
-    auto res = match.Inner().parse_as_f32();
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
+    return assign(match.Inner().parse_as_f32());
   } else if constexpr (std::is_same_v<T, double>) {
-    auto res = match.Inner().parse_as_f64();
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
+    return assign(match.Inner().parse_as_f64());
+  } else {
+    static_assert(kAlwaysFalse<T>, "Unsupported capture argument type");
   }
-  return false;
 }
 
 }  // namespace internal
