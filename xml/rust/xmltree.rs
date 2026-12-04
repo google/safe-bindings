@@ -991,6 +991,8 @@ fn parser_config() -> xmltree::ParserConfig {
         .ignore_comments(false)
         .whitespace_to_characters(true)
         .allow_multiple_root_elements(false)
+        .max_entity_expansion_depth(0)
+        .max_entity_expansion_length(0)
 }
 
 /// Validates that `local_name` and (if present) `prefix` are valid W3C XML `NCName`s.
@@ -1046,6 +1048,9 @@ fn parse_element(
     scanner_max_depth: usize,
     reported_max_depth: usize,
 ) -> Result<Element, ParseError> {
+    crate::entity_declarations::reject_entity_declarations(data)
+        .map_err(|e| ParseError { message: e.to_string() })?;
+
     let config = parser_config();
     let depth_check = crate::nesting_depth::check_nesting_depth(data, scanner_max_depth, config.clone());
     if depth_check == Err(crate::nesting_depth::NestingDepthError::ExceededMaxDepth) {
