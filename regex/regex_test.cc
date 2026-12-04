@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -97,6 +98,60 @@ static_assert(CanCallSplitN<const Regex&>);
 static_assert(CanCallSplitN<Regex&>);
 static_assert(!CanCallSplitN<Regex&&>);
 static_assert(!CanCallSplitN<const Regex&&>);
+
+struct UnsupportedCaptureType {};
+
+template <typename T>
+concept CanConstructArg = requires(T* p) {
+  Arg(p);
+  MakeArg(p);
+};
+template <typename T>
+concept CanUseRadixHelpers = requires(T* p) {
+  Hex(p);
+  Octal(p);
+  CRadix(p);
+};
+
+static_assert(CanConstructArg<signed char>);
+static_assert(CanConstructArg<unsigned char>);
+static_assert(CanConstructArg<short>);
+static_assert(CanConstructArg<unsigned short>);
+static_assert(CanConstructArg<int>);
+static_assert(CanConstructArg<unsigned int>);
+static_assert(CanConstructArg<long>);
+static_assert(CanConstructArg<unsigned long>);
+static_assert(CanConstructArg<long long>);
+static_assert(CanConstructArg<unsigned long long>);
+static_assert(CanConstructArg<size_t>);
+static_assert(CanConstructArg<ptrdiff_t>);
+static_assert(CanConstructArg<float>);
+static_assert(CanConstructArg<double>);
+static_assert(CanConstructArg<std::string>);
+static_assert(CanConstructArg<absl::string_view>);
+static_assert(CanConstructArg<std::optional<size_t>>);
+static_assert(CanConstructArg<std::optional<long>>);
+static_assert(!CanConstructArg<bool>);
+static_assert(!CanConstructArg<char>);
+static_assert(!CanConstructArg<wchar_t>);
+static_assert(!CanConstructArg<long double>);
+static_assert(!CanConstructArg<const int>);
+static_assert(!CanConstructArg<UnsupportedCaptureType>);
+static_assert(!CanConstructArg<std::optional<bool>>);
+static_assert(!CanConstructArg<std::optional<char>>);
+static_assert(!CanConstructArg<std::optional<std::optional<int>>>);
+
+static_assert(CanUseRadixHelpers<size_t>);
+static_assert(CanUseRadixHelpers<long>);
+static_assert(CanUseRadixHelpers<unsigned long>);
+static_assert(CanUseRadixHelpers<long long>);
+static_assert(CanUseRadixHelpers<unsigned long long>);
+static_assert(CanUseRadixHelpers<std::optional<size_t>>);
+static_assert(!CanUseRadixHelpers<bool>);
+static_assert(!CanUseRadixHelpers<char>);
+static_assert(!CanUseRadixHelpers<float>);
+static_assert(!CanUseRadixHelpers<double>);
+static_assert(!CanUseRadixHelpers<std::string>);
 
 template <typename T>
 absl::string_view AsStringView(const T& s) {
@@ -435,6 +490,61 @@ TEST(RegexTest, PartialMatch) {
   EXPECT_THAT(u8, Eq(255));
   EXPECT_THAT(i64, Eq(123456789012345LL));
   EXPECT_THAT(oct, Eq(0123));  // Octal 123 = 83 decimal
+}
+
+TEST(RegexTest, StandardIntegerTypes) {
+  size_t line = 0;
+  size_t column = 0;
+  ASSERT_TRUE(FullMatch("app.js:12:34", R"(([^\(\)]+):(\d+):(\d+))", nullptr,
+                        &line, &column));
+  EXPECT_THAT(line, Eq(12u));
+  EXPECT_THAT(column, Eq(34u));
+
+  short s = 0;
+  unsigned short us = 0;
+  long l = 0;
+  unsigned long ul = 0;
+  long long ll = 0;
+  unsigned long long ull = 0;
+  ptrdiff_t diff = 0;
+  ASSERT_TRUE(FullMatch(
+      "-12 34 -56 78 -90 123 -45",
+      R"((-?\d+) (\d+) (-?\d+) (\d+) (-?\d+) (\d+) (-?\d+))", &s, &us, &l, &ul,
+      &ll, &ull, &diff));
+  EXPECT_THAT(s, Eq(-12));
+  EXPECT_THAT(us, Eq(34u));
+  EXPECT_THAT(l, Eq(-56L));
+  EXPECT_THAT(ul, Eq(78UL));
+  EXPECT_THAT(ll, Eq(-90LL));
+  EXPECT_THAT(ull, Eq(123ULL));
+  EXPECT_THAT(diff, Eq(-45));
+
+  // Verify boundary values and radix helpers for long / unsigned long / size_t.
+  const std::string max_long = std::to_string(std::numeric_limits<long>::max());
+  const std::string min_long = std::to_string(std::numeric_limits<long>::min());
+  const std::string max_size =
+      std::to_string(std::numeric_limits<size_t>::max());
+  ASSERT_TRUE(FullMatch(max_long, R"((-?\d+))", &l));
+  EXPECT_THAT(l, Eq(std::numeric_limits<long>::max()));
+  ASSERT_TRUE(FullMatch(min_long, R"((-?\d+))", &l));
+  EXPECT_THAT(l, Eq(std::numeric_limits<long>::min()));
+  ASSERT_TRUE(FullMatch(max_size, R"((\d+))", &line));
+  EXPECT_THAT(line, Eq(std::numeric_limits<size_t>::max()));
+  EXPECT_FALSE(FullMatch("-1", R"((-?\d+))", &line));
+  EXPECT_FALSE(FullMatch("99999999999999999999999999999", R"((\d+))", &ul));
+
+  ASSERT_TRUE(FullMatch("0x1a", "(.*)", Hex(&ul)));
+  EXPECT_THAT(ul, Eq(0x1aUL));
+  ASSERT_TRUE(FullMatch("77", "(.*)", Octal(&ul)));
+  EXPECT_THAT(ul, Eq(077UL));
+  ASSERT_TRUE(FullMatch("0x2b", "(.*)", CRadix(&line)));
+  EXPECT_THAT(line, Eq(0x2bU));
+
+  std::optional<size_t> opt_size;
+  ASSERT_TRUE(FullMatch("a", R"(a(\d+)?)", &opt_size));
+  EXPECT_THAT(opt_size, Eq(std::nullopt));
+  ASSERT_TRUE(FullMatch("a0xff", R"(a(.*))", Hex(&opt_size)));
+  EXPECT_THAT(opt_size, Optional(Eq(0xffU)));
 }
 
 TEST(RegexTest, FullMatchCaptureNumbering) {
