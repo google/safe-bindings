@@ -30,7 +30,17 @@ Concrete examples of `xmltree` enforcing stricter validity include:
     -   **libxml2:** Parses successfully.
     -   **xmltree:** Returns error (`Unexpected token inside qualified name:`).
 
+4.  **DTD `<!ENTITY>` Declarations**
+
+    -   **Example:** `<!DOCTYPE r [<!ENTITY e "x">]><r>&e;</r>`
+    -   **libxml2:** Parses entity declarations.
+    -   **xmltree:** Returns error (`XML entity declarations are not allowed`)
+        to prevent unbounded entity expansion. Predefined XML entities (`&lt;`,
+        `&gt;`, `&amp;`, `&apos;`, `&quot;`), numeric character references
+        (`&#...;`, `&#x...;`), and entity-free `<!DOCTYPE>` declarations remain
+        supported.
+
 Consumers migrating from `libxml2` to `xmltree` might implicitly depend on this
 "lax" behavior (Hyrum's Law). When migrating existing consumers, ensure their
 workloads do not rely on `libxml2`'s permissive parsing of these malformed
-namespace patterns.
+namespace patterns or custom DTD entity declarations.
