@@ -987,7 +987,10 @@ impl XmlDocument {
 }
 
 fn parser_config() -> xmltree::ParserConfig {
-    xmltree::ParserConfig::new().ignore_comments(false).whitespace_to_characters(true)
+    xmltree::ParserConfig::new()
+        .ignore_comments(false)
+        .whitespace_to_characters(true)
+        .allow_multiple_root_elements(false)
 }
 
 /// Validates that `local_name` and (if present) `prefix` are valid W3C XML `NCName`s.
