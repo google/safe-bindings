@@ -13,8 +13,10 @@
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "rust/jxl_bridge_rs.h"
 
 namespace safe_bindings::jxl_bridge {
+
 namespace {
 
 using ::testing::ElementsAre;
@@ -72,6 +74,33 @@ TEST(JxlBridgeTest, BytesPerSampleReturnsCorrectValues) {
   EXPECT_EQ(BytesPerSample(DataType::U16), 2);
   EXPECT_EQ(BytesPerSample(DataType::F32), 4);
   EXPECT_EQ(BytesPerSample(DataType::F16), 2);
+}
+
+TEST(JxlBridgeTest, PanicAcrossFfiIsCaughtAndPoisonsDecoder) {
+  // JxlDecoder keeps its Rust decoder private, so call the Crubit binding
+  // directly. Every call below goes through a generated extern "C" thunk.
+  std::optional<jxl_bridge_rs::decoder::JxlBridgeDecoder> decoder(
+      jxl_bridge_rs::decoder::JxlBridgeDecoder::new_());
+  EXPECT_THAT(decoder->panic_for_testing(),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Rust panic caught in jxl_bridge: "
+                                 "panic_for_testing")));
+  EXPECT_FALSE(decoder->has_more_frames());
+
+  // The decoder is poisoned: later calls fail without re-entering jxl-rs.
+  const uint8_t sig[] = {0xff, 0x0a};
+  EXPECT_THAT(
+      decoder->decode_header(absl::Span<const uint8_t>(sig)),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Decoder is poisoned after a previous panic")));
+  EXPECT_THAT(
+      decoder->panic_for_testing(),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Decoder is poisoned after a previous panic")));
+
+  // Destroying the poisoned decoder runs the Rust drop glue through the Crubit
+  // thunk, outside catch_unwind; a panic there would abort this test.
+  decoder.reset();
 }
 
 }  // namespace
