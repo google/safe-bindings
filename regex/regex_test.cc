@@ -102,56 +102,69 @@ static_assert(!CanCallSplitN<const Regex&&>);
 struct UnsupportedCaptureType {};
 
 template <typename T>
-concept CanConstructArg = requires(T* p) {
-  Arg(p);
-  MakeArg(p);
-};
+concept CanConstructArg = requires(T* p) { Arg(p); };
 template <typename T>
-concept CanUseRadixHelpers = requires(T* p) {
-  Hex(p);
-  Octal(p);
-  CRadix(p);
-};
+concept CanMakeArg = requires(T* p) { MakeArg(p); };
+template <typename T>
+concept CanUseHex = requires(T* p) { Hex(p); };
+template <typename T>
+concept CanUseOctal = requires(T* p) { Octal(p); };
+template <typename T>
+concept CanUseCRadix = requires(T* p) { CRadix(p); };
 
-static_assert(CanConstructArg<signed char>);
-static_assert(CanConstructArg<unsigned char>);
-static_assert(CanConstructArg<short>);
-static_assert(CanConstructArg<unsigned short>);
-static_assert(CanConstructArg<int>);
-static_assert(CanConstructArg<unsigned int>);
-static_assert(CanConstructArg<long>);
-static_assert(CanConstructArg<unsigned long>);
-static_assert(CanConstructArg<long long>);
-static_assert(CanConstructArg<unsigned long long>);
-static_assert(CanConstructArg<size_t>);
-static_assert(CanConstructArg<ptrdiff_t>);
-static_assert(CanConstructArg<float>);
-static_assert(CanConstructArg<double>);
-static_assert(CanConstructArg<std::string>);
-static_assert(CanConstructArg<absl::string_view>);
-static_assert(CanConstructArg<std::optional<size_t>>);
-static_assert(CanConstructArg<std::optional<long>>);
-static_assert(!CanConstructArg<bool>);
-static_assert(!CanConstructArg<char>);
-static_assert(!CanConstructArg<wchar_t>);
-static_assert(!CanConstructArg<long double>);
-static_assert(!CanConstructArg<const int>);
-static_assert(!CanConstructArg<UnsupportedCaptureType>);
-static_assert(!CanConstructArg<std::optional<bool>>);
-static_assert(!CanConstructArg<std::optional<char>>);
-static_assert(!CanConstructArg<std::optional<std::optional<int>>>);
+template <typename T>
+constexpr bool kSupportsArg = CanConstructArg<T> && CanMakeArg<T>;
+template <typename T>
+constexpr bool kRejectsArg = !CanConstructArg<T> && !CanMakeArg<T>;
+template <typename T>
+constexpr bool kSupportsRadixHelpers =
+    CanUseHex<T> && CanUseOctal<T> && CanUseCRadix<T>;
+template <typename T>
+constexpr bool kRejectsRadixHelpers =
+    !CanUseHex<T> && !CanUseOctal<T> && !CanUseCRadix<T>;
 
-static_assert(CanUseRadixHelpers<size_t>);
-static_assert(CanUseRadixHelpers<long>);
-static_assert(CanUseRadixHelpers<unsigned long>);
-static_assert(CanUseRadixHelpers<long long>);
-static_assert(CanUseRadixHelpers<unsigned long long>);
-static_assert(CanUseRadixHelpers<std::optional<size_t>>);
-static_assert(!CanUseRadixHelpers<bool>);
-static_assert(!CanUseRadixHelpers<char>);
-static_assert(!CanUseRadixHelpers<float>);
-static_assert(!CanUseRadixHelpers<double>);
-static_assert(!CanUseRadixHelpers<std::string>);
+static_assert(kSupportsArg<signed char>);
+static_assert(kSupportsArg<unsigned char>);
+static_assert(kSupportsArg<short>);
+static_assert(kSupportsArg<unsigned short>);
+static_assert(kSupportsArg<int>);
+static_assert(kSupportsArg<unsigned int>);
+static_assert(kSupportsArg<long>);
+static_assert(kSupportsArg<unsigned long>);
+static_assert(kSupportsArg<long long>);
+static_assert(kSupportsArg<unsigned long long>);
+static_assert(kSupportsArg<size_t>);
+static_assert(kSupportsArg<ptrdiff_t>);
+static_assert(kSupportsArg<float>);
+static_assert(kSupportsArg<double>);
+static_assert(kSupportsArg<std::string>);
+static_assert(kSupportsArg<absl::string_view>);
+static_assert(kSupportsArg<std::optional<size_t>>);
+static_assert(kSupportsArg<std::optional<long>>);
+static_assert(kRejectsArg<bool>);
+static_assert(kRejectsArg<char>);
+static_assert(kRejectsArg<wchar_t>);
+static_assert(kRejectsArg<long double>);
+static_assert(kRejectsArg<const int>);
+static_assert(kRejectsArg<UnsupportedCaptureType>);
+static_assert(kRejectsArg<std::optional<bool>>);
+static_assert(kRejectsArg<std::optional<char>>);
+static_assert(kRejectsArg<std::optional<std::optional<int>>>);
+
+static_assert(kSupportsRadixHelpers<size_t>);
+static_assert(kSupportsRadixHelpers<long>);
+static_assert(kSupportsRadixHelpers<unsigned long>);
+static_assert(kSupportsRadixHelpers<long long>);
+static_assert(kSupportsRadixHelpers<unsigned long long>);
+static_assert(kSupportsRadixHelpers<std::optional<size_t>>);
+static_assert(kRejectsRadixHelpers<bool>);
+static_assert(kRejectsRadixHelpers<char>);
+static_assert(kRejectsRadixHelpers<float>);
+static_assert(kRejectsRadixHelpers<double>);
+static_assert(kRejectsRadixHelpers<std::string>);
+static_assert(kRejectsRadixHelpers<const int>);
+static_assert(kRejectsRadixHelpers<std::optional<std::string>>);
+static_assert(kRejectsRadixHelpers<std::optional<float>>);
 
 template <typename T>
 absl::string_view AsStringView(const T& s) {
@@ -545,6 +558,9 @@ TEST(RegexTest, StandardIntegerTypes) {
   EXPECT_THAT(opt_size, Eq(std::nullopt));
   ASSERT_TRUE(FullMatch("a0xff", R"(a(.*))", Hex(&opt_size)));
   EXPECT_THAT(opt_size, Optional(Eq(0xffU)));
+  ASSERT_TRUE(FullMatch("a", R"(a([0-9a-f]+)?)", Hex(&opt_size)));
+  EXPECT_THAT(opt_size, Eq(std::nullopt));
+  EXPECT_FALSE(FullMatch("aZZZ", R"(a(.*))", Hex(&opt_size)));
 }
 
 TEST(RegexTest, FullMatchCaptureNumbering) {
