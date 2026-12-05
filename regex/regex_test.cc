@@ -548,7 +548,7 @@ TEST(RegexTest, FullMatchInvalidPatternAndInlineFlags) {
   // Invalid patterns must not break out of internal anchor grouping.
   EXPECT_FALSE(FullMatch("xxb", "a)|(b"));
   EXPECT_FALSE(FullMatch("axx", "a)|(b"));
-  EXPECT_FALSE(FullMatch("a)", R"(a)\)"));
+  EXPECT_FALSE(FullMatch("a)", "a)\\"));
 
   // Inline flags and comments in verbose mode work properly.
   EXPECT_TRUE(FullMatch("ab", "(?x)a b # comment"));
@@ -579,6 +579,9 @@ TEST(RegexTest, Consume) {
   ASSERT_TRUE(Consume(&input, *r, &a));
   EXPECT_THAT(a, Eq(123));
   EXPECT_THAT(input, Eq(" 456"));
+  EXPECT_FALSE(Consume(&input, *r, &a));
+  EXPECT_THAT(a, Eq(123));
+  EXPECT_THAT(input, Eq(" 456"));
 
   input = "123 456";
   ASSERT_TRUE(Consume(&input, *r));
@@ -591,7 +594,7 @@ TEST(RegexTest, Consume) {
   EXPECT_FALSE(Consume(&input, "a)|(b"));
   EXPECT_THAT(input, Eq("bcd"));
   input = "a)x";
-  EXPECT_FALSE(Consume(&input, R"(a)\)"));
+  EXPECT_FALSE(Consume(&input, "a)\\"));
   EXPECT_THAT(input, Eq("a)x"));
 
   // Inline verbose comments and multiline ^ respect start-of-input anchoring.

@@ -815,13 +815,17 @@ bool PartialMatch(absl::string_view text, const Regex& r, Args&&... args) {
 // Returns true on a successful full match, false otherwise.
 //
 // This is a convenience function that only works with patterns passed as
-// strings. If you want full match on a pre-compiled regex, use PartialMatch on
-// a Regex with anchors (e.g., "\A(?:...)\z").
+// strings. If you want full match on a pre-compiled regex, compile it with
+// `Options{.add_begin_and_end_anchors = true}` (prefer this over manually
+// concatenating `\A(?:...)\z`, which is unsafe for untrusted patterns) and use
+// PartialMatch.
 //
-// The reason we don't allow passing a pre-compiled regex is that the underlying
-// Rust crate only supports partial search. Adding anchors under the hood would
-// require an expensive recompilation step, which defeats the point of passing a
-// pre-compiled regex in the first place.
+// We don't allow passing a pre-compiled regex because while `regex_automata`
+// supports start-anchored search (as used by Consume), full-match semantics
+// (end anchoring with alternation such as `a|abc`) still require compile-time
+// anchors. Adding them under the hood would require an expensive recompilation
+// step, which defeats the point of passing a pre-compiled regex in the first
+// place.
 template <typename... Args>
 bool FullMatch(absl::string_view text, absl::string_view pattern,
                Args&&... args) {
