@@ -132,9 +132,9 @@ typedef struct {
   lzma_match_finder mf;
   uint32_t depth;
 
-  uint32_t reserved_int1;
-  uint32_t reserved_int2;
-  uint32_t reserved_int3;
+  uint32_t ext_flags;
+  uint32_t ext_size_low;
+  uint32_t ext_size_high;
   uint32_t reserved_int4;
   uint32_t reserved_int5;
   uint32_t reserved_int6;
@@ -204,18 +204,18 @@ typedef struct {
   lzma_reserved_enum reserved_enum1;
   lzma_reserved_enum reserved_enum2;
   lzma_reserved_enum reserved_enum3;
-  void* reserved_ptr1;
-  void* reserved_ptr2;
-  void* reserved_ptr3;
-  void* reserved_ptr4;
-  uint64_t reserved_int1;
-  uint64_t reserved_int2;
-  uint64_t reserved_int3;
-  uint64_t reserved_int4;
+  uint32_t reserved_int1;
+  uint32_t reserved_int2;
+  uint32_t reserved_int3;
+  uint32_t reserved_int4;
   uint64_t memlimit_threading;
   uint64_t memlimit_stop;
   uint64_t reserved_int7;
   uint64_t reserved_int8;
+  void* reserved_ptr1;
+  void* reserved_ptr2;
+  void* reserved_ptr3;
+  void* reserved_ptr4;
 } lzma_mt;
 
 /* ---- Decoder flags ---- */
@@ -249,7 +249,7 @@ typedef struct {
   size_t avail_out;
   uint64_t total_out;
 
-  const void* allocator; /* Accepted but ignored. */
+  const lzma_allocator* allocator; /* Accepted but ignored. */
   lzma_internal* internal;
 
   void* reserved_ptr1;
@@ -417,7 +417,10 @@ lzma_ret lzma_stream_encoder(lzma_stream* strm, const lzma_filter* filters,
 // `strm` must point to an `lzma_stream` initialized with LZMA_STREAM_INIT.
 //
 // `options` must point to a valid `lzma_mt` struct containing the
-// initialization options.
+// initialization options. Matching liblzma, `memlimit_threading`,
+// `memlimit_stop`, and reserved fields are ignored (and need not be
+// initialized). `timeout` is accepted for compatibility and ignored (calls to
+// `lzma_code` block until progress or completion).
 //
 // Returns `LZMA_OK` upon successful initialization, `LZMA_OPTIONS_ERROR`
 // if the options are invalid or unsupported, or `LZMA_PROG_ERROR` if
@@ -523,7 +526,8 @@ lzma_ret lzma_properties_encode(const lzma_filter* filter, uint8_t* props);
 // lzma_options_delta) depending on the filter type. The caller must free it
 // using `free()`. Note that a custom allocator is not supported, and
 // `libc::malloc` is always used. The `allocator` argument must be nullptr.
-lzma_ret lzma_properties_decode(lzma_filter* filter, const void* allocator,
+lzma_ret lzma_properties_decode(lzma_filter* filter,
+                                const lzma_allocator* allocator,
                                 const uint8_t* props, size_t props_size);
 
 /* ---- Utility functions ---- */

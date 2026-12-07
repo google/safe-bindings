@@ -6,7 +6,7 @@ use std::ffi::c_void;
 
 use crate::helpers::{mf_to_c, mode_to_c};
 use crate::types::{
-    self, lzma_bool, lzma_filter, lzma_options_delta, lzma_options_lzma, lzma_ret,
+    self, lzma_allocator, lzma_bool, lzma_filter, lzma_options_delta, lzma_options_lzma, lzma_ret,
     LZMA_DELTA_TYPE_BYTE, LZMA_MEM_ERROR, LZMA_MF_BT4, LZMA_MODE_NORMAL, LZMA_OK,
     LZMA_OPTIONS_ERROR, LZMA_PROG_ERROR,
 };
@@ -244,7 +244,7 @@ fn lzma_properties_encode_inner(f: &lzma_filter, props_slice: &mut [u8]) -> lzma
 #[unsafe(export_name = crate::prefix!(lzma_properties_decode))]
 pub unsafe extern "C" fn lzma_properties_decode(
     filter: Option<&mut lzma_filter>,
-    allocator: *const c_void,
+    allocator: *const lzma_allocator,
     props: *const u8,
     props_size: usize,
 ) -> lzma_ret {
@@ -315,9 +315,9 @@ fn lzma_properties_decode_inner(f: &mut lzma_filter, props: &[u8]) -> lzma_ret {
                 nice_len: 64,
                 mf: LZMA_MF_BT4,
                 depth: 0,
-                reserved_int1: 0,
-                reserved_int2: 0,
-                reserved_int3: 0,
+                ext_flags: 0,
+                ext_size_low: 0,
+                ext_size_high: 0,
                 reserved_int4: 0,
                 reserved_int5: 0,
                 reserved_int6: 0,
@@ -358,9 +358,9 @@ fn lzma_properties_decode_inner(f: &mut lzma_filter, props: &[u8]) -> lzma_ret {
                 nice_len: 64,
                 mf: LZMA_MF_BT4,
                 depth: 0,
-                reserved_int1: 0,
-                reserved_int2: 0,
-                reserved_int3: 0,
+                ext_flags: 0,
+                ext_size_low: 0,
+                ext_size_high: 0,
                 reserved_int4: 0,
                 reserved_int5: 0,
                 reserved_int6: 0,

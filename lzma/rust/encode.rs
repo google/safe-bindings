@@ -132,7 +132,12 @@ pub unsafe extern "C" fn lzma_stream_encoder(
 /// # Safety
 /// `strm` must be null or point to a valid, writable `lzma_stream`. The caller must have
 /// exclusive ownership of the struct (no concurrent aliasing) during this call.
-/// `options` must be either null or point to a valid `lzma_mt` struct.
+/// If `options` is non-null, it must be properly aligned for `lzma_mt`, dereferenceable for
+/// `size_of::<lzma_mt>()` bytes within a single live allocation, and not concurrently mutated for
+/// the duration of this call. Its `flags`, `threads`, `block_size`, `filters`, `check`, and
+/// (when `filters` is null) `preset` fields must be initialized; `memlimit_threading`,
+/// `memlimit_stop`, `reserved_*`, and (in this implementation) `timeout` are unread and may be
+/// uninitialized.
 /// If `options` is non-null and `options->filters` is non-null, the filters array must be a
 /// valid array terminated by a filter with `id == LZMA_VLI_UNKNOWN`, and each filter's
 /// `options` pointer must either be null or valid according to its `id`.
@@ -145,28 +150,17 @@ pub unsafe extern "C" fn lzma_stream_encoder_mt(
         return LZMA_PROG_ERROR;
     }
 
-    // SAFETY: Per caller promise, `options` is a valid pointer to `lzma_mt` if non-null.
-    // The null check was performed above.
+    // SAFETY: `options` is non-null (checked above), properly aligned, dereferenceable for
+    // `size_of::<lzma_mt>()` bytes in a single live allocation, and unmutated during this call per
+    // `# Safety`. Forming `&lzma_mt` with uninitialized unread fields is sound under UCG#414; only
+    // the initialized fields (`flags`, `threads`, `block_size`, `filters`, `check`, and `preset`
+    // when `filters` is null) are read below.
     let mt = unsafe { &*options };
 
-    if mt.flags != 0
-        || mt.reserved_enum1 != 0
-        || mt.reserved_enum2 != 0
-        || mt.reserved_enum3 != 0
-        || !mt.reserved_ptr1.is_null()
-        || !mt.reserved_ptr2.is_null()
-        || !mt.reserved_ptr3.is_null()
-        || !mt.reserved_ptr4.is_null()
-        || mt.reserved_int1 != 0
-        || mt.reserved_int2 != 0
-        || mt.reserved_int3 != 0
-        || mt.reserved_int4 != 0
-        || mt.memlimit_threading != 0
-        || mt.memlimit_stop != 0
-        || mt.reserved_int7 != 0
-        || mt.reserved_int8 != 0
-        || mt.timeout != 0
-    {
+    // `memlimit_threading`, `memlimit_stop`, and `reserved_*` are ignored by liblzma's encoder
+    // (and those fields may be left uninitialized). `timeout` is accepted and ignored here because
+    // `lzma_rust2::XzWriterMt` exposes no timeout API and liblzma makes no timing guarantees.
+    if mt.flags != 0 {
         return LZMA_OPTIONS_ERROR;
     }
     let threads = match mt.threads {
