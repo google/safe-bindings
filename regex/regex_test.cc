@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -97,6 +98,73 @@ static_assert(CanCallSplitN<const Regex&>);
 static_assert(CanCallSplitN<Regex&>);
 static_assert(!CanCallSplitN<Regex&&>);
 static_assert(!CanCallSplitN<const Regex&&>);
+
+struct UnsupportedCaptureType {};
+
+template <typename T>
+concept CanConstructArg = requires(T* p) { Arg(p); };
+template <typename T>
+concept CanMakeArg = requires(T* p) { MakeArg(p); };
+template <typename T>
+concept CanUseHex = requires(T* p) { Hex(p); };
+template <typename T>
+concept CanUseOctal = requires(T* p) { Octal(p); };
+template <typename T>
+concept CanUseCRadix = requires(T* p) { CRadix(p); };
+
+template <typename T>
+constexpr bool kSupportsArg = CanConstructArg<T> && CanMakeArg<T>;
+template <typename T>
+constexpr bool kRejectsArg = !CanConstructArg<T> && !CanMakeArg<T>;
+template <typename T>
+constexpr bool kSupportsRadixHelpers =
+    CanUseHex<T> && CanUseOctal<T> && CanUseCRadix<T>;
+template <typename T>
+constexpr bool kRejectsRadixHelpers =
+    !CanUseHex<T> && !CanUseOctal<T> && !CanUseCRadix<T>;
+
+static_assert(kSupportsArg<signed char>);
+static_assert(kSupportsArg<unsigned char>);
+static_assert(kSupportsArg<short>);
+static_assert(kSupportsArg<unsigned short>);
+static_assert(kSupportsArg<int>);
+static_assert(kSupportsArg<unsigned int>);
+static_assert(kSupportsArg<long>);
+static_assert(kSupportsArg<unsigned long>);
+static_assert(kSupportsArg<long long>);
+static_assert(kSupportsArg<unsigned long long>);
+static_assert(kSupportsArg<size_t>);
+static_assert(kSupportsArg<ptrdiff_t>);
+static_assert(kSupportsArg<float>);
+static_assert(kSupportsArg<double>);
+static_assert(kSupportsArg<std::string>);
+static_assert(kSupportsArg<absl::string_view>);
+static_assert(kSupportsArg<std::optional<size_t>>);
+static_assert(kSupportsArg<std::optional<long>>);
+static_assert(kRejectsArg<bool>);
+static_assert(kRejectsArg<char>);
+static_assert(kRejectsArg<wchar_t>);
+static_assert(kRejectsArg<long double>);
+static_assert(kRejectsArg<const int>);
+static_assert(kRejectsArg<UnsupportedCaptureType>);
+static_assert(kRejectsArg<std::optional<bool>>);
+static_assert(kRejectsArg<std::optional<char>>);
+static_assert(kRejectsArg<std::optional<std::optional<int>>>);
+
+static_assert(kSupportsRadixHelpers<size_t>);
+static_assert(kSupportsRadixHelpers<long>);
+static_assert(kSupportsRadixHelpers<unsigned long>);
+static_assert(kSupportsRadixHelpers<long long>);
+static_assert(kSupportsRadixHelpers<unsigned long long>);
+static_assert(kSupportsRadixHelpers<std::optional<size_t>>);
+static_assert(kRejectsRadixHelpers<bool>);
+static_assert(kRejectsRadixHelpers<char>);
+static_assert(kRejectsRadixHelpers<float>);
+static_assert(kRejectsRadixHelpers<double>);
+static_assert(kRejectsRadixHelpers<std::string>);
+static_assert(kRejectsRadixHelpers<const int>);
+static_assert(kRejectsRadixHelpers<std::optional<std::string>>);
+static_assert(kRejectsRadixHelpers<std::optional<float>>);
 
 template <typename T>
 absl::string_view AsStringView(const T& s) {
@@ -435,6 +503,64 @@ TEST(RegexTest, PartialMatch) {
   EXPECT_THAT(u8, Eq(255));
   EXPECT_THAT(i64, Eq(123456789012345LL));
   EXPECT_THAT(oct, Eq(0123));  // Octal 123 = 83 decimal
+}
+
+TEST(RegexTest, StandardIntegerTypes) {
+  size_t line = 0;
+  size_t column = 0;
+  ASSERT_TRUE(FullMatch("app.js:12:34", R"(([^\(\)]+):(\d+):(\d+))", nullptr,
+                        &line, &column));
+  EXPECT_THAT(line, Eq(12u));
+  EXPECT_THAT(column, Eq(34u));
+
+  short s = 0;
+  unsigned short us = 0;
+  long l = 0;
+  unsigned long ul = 0;
+  long long ll = 0;
+  unsigned long long ull = 0;
+  ptrdiff_t diff = 0;
+  ASSERT_TRUE(FullMatch(
+      "-12 34 -56 78 -90 123 -45",
+      R"((-?\d+) (\d+) (-?\d+) (\d+) (-?\d+) (\d+) (-?\d+))", &s, &us, &l, &ul,
+      &ll, &ull, &diff));
+  EXPECT_THAT(s, Eq(-12));
+  EXPECT_THAT(us, Eq(34u));
+  EXPECT_THAT(l, Eq(-56L));
+  EXPECT_THAT(ul, Eq(78UL));
+  EXPECT_THAT(ll, Eq(-90LL));
+  EXPECT_THAT(ull, Eq(123ULL));
+  EXPECT_THAT(diff, Eq(-45));
+
+  // Verify boundary values and radix helpers for long / unsigned long / size_t.
+  const std::string max_long = std::to_string(std::numeric_limits<long>::max());
+  const std::string min_long = std::to_string(std::numeric_limits<long>::min());
+  const std::string max_size =
+      std::to_string(std::numeric_limits<size_t>::max());
+  ASSERT_TRUE(FullMatch(max_long, R"((-?\d+))", &l));
+  EXPECT_THAT(l, Eq(std::numeric_limits<long>::max()));
+  ASSERT_TRUE(FullMatch(min_long, R"((-?\d+))", &l));
+  EXPECT_THAT(l, Eq(std::numeric_limits<long>::min()));
+  ASSERT_TRUE(FullMatch(max_size, R"((\d+))", &line));
+  EXPECT_THAT(line, Eq(std::numeric_limits<size_t>::max()));
+  EXPECT_FALSE(FullMatch("-1", R"((-?\d+))", &line));
+  EXPECT_FALSE(FullMatch("99999999999999999999999999999", R"((\d+))", &ul));
+
+  ASSERT_TRUE(FullMatch("0x1a", "(.*)", Hex(&ul)));
+  EXPECT_THAT(ul, Eq(0x1aUL));
+  ASSERT_TRUE(FullMatch("77", "(.*)", Octal(&ul)));
+  EXPECT_THAT(ul, Eq(077UL));
+  ASSERT_TRUE(FullMatch("0x2b", "(.*)", CRadix(&line)));
+  EXPECT_THAT(line, Eq(0x2bU));
+
+  std::optional<size_t> opt_size;
+  ASSERT_TRUE(FullMatch("a", R"(a(\d+)?)", &opt_size));
+  EXPECT_THAT(opt_size, Eq(std::nullopt));
+  ASSERT_TRUE(FullMatch("a0xff", R"(a(.*))", Hex(&opt_size)));
+  EXPECT_THAT(opt_size, Optional(Eq(0xffU)));
+  ASSERT_TRUE(FullMatch("a", R"(a([0-9a-f]+)?)", Hex(&opt_size)));
+  EXPECT_THAT(opt_size, Eq(std::nullopt));
+  EXPECT_FALSE(FullMatch("aZZZ", R"(a(.*))", Hex(&opt_size)));
 }
 
 TEST(RegexTest, FullMatchCaptureNumbering) {
