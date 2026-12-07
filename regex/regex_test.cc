@@ -18,9 +18,11 @@
 
 using absl_testing::IsOk;
 using absl_testing::StatusIs;
+using testing::AllOf;
 using testing::ElementsAre;
 using testing::Eq;
 using testing::FieldsAre;
+using testing::HasSubstr;
 using testing::Optional;
 
 namespace security::regex {
@@ -1119,9 +1121,72 @@ TEST(RegexSetTest, Options) {
 }
 
 TEST(RegexSetTest, CompileError) {
-  std::vector<absl::string_view> patterns = {"a", "b["};
+  std::vector<absl::string_view> patterns = {"a", "b(", "c"};
   EXPECT_THAT(RegexSet::Compile(patterns),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("pattern 1"),
+                             HasSubstr("unclosed group"))));
+  EXPECT_THAT(
+      RegexSet::Compile(patterns, {.re2_compatibility = true}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("pattern 1"), HasSubstr("unclosed group"))));
+  EXPECT_THAT(
+      RegexSet::Compile(patterns, {.add_begin_and_end_anchors = true}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("pattern 1"), HasSubstr("unclosed group"))));
+
+  // HIR error (passes AST parser/rewriter, fails during compilation).
+  std::vector<absl::string_view> bad_unicode = {"a", "b", R"(\p{Foo})"};
+  EXPECT_THAT(
+      RegexSet::Compile(bad_unicode),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("pattern 2"),
+                     HasSubstr("Unicode property not found"))));
+  EXPECT_THAT(
+      RegexSet::Compile(bad_unicode, {.re2_compatibility = true}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("pattern 2"),
+                     HasSubstr("Unicode property not found"))));
+
+  // Invalid UTF-8 reports the failing pattern index in both modes.
+  std::vector<absl::string_view> bad_utf8 = {"a", "\xff", "c"};
+  EXPECT_THAT(RegexSet::Compile(bad_utf8),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("pattern 1")));
+  EXPECT_THAT(RegexSet::Compile(bad_utf8, {.re2_compatibility = true}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("pattern 1")));
+
+  // Size limit error includes the underlying NFA error details.
+  std::vector<absl::string_view> large = {R"(\w)"};
+  EXPECT_THAT(
+      RegexSet::Compile(large, {.encoding = Encoding::kUtf8, .size_limit = 45000}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("exceeded limit of 45000")));
+}
+
+TEST(RegexTest, CompileErrorMessages) {
+  // AST parse error includes inner error both with and without compat.
+  EXPECT_THAT(Regex::Compile(R"(a\x4)"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("incomplete escape sequence")));
+  EXPECT_THAT(Regex::Compile(R"(a\x4)", {.re2_compatibility = true}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("incomplete escape sequence")));
+
+  // HIR translation error includes inner error both with and without compat.
+  EXPECT_THAT(Regex::Compile(R"(\p{Foo})"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unicode property not found")));
+  EXPECT_THAT(Regex::Compile(R"(\p{Foo})", {.re2_compatibility = true}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Unicode property not found")));
+
+  // NFA size limit error includes the limit details.
+  EXPECT_THAT(
+      Regex::Compile(R"(\w)", {.encoding = Encoding::kUtf8, .size_limit = 45000}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("exceeded limit of 45000")));
 }
 
 TEST(RegexSetTest, RE2Match) {
