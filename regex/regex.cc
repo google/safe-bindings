@@ -153,12 +153,23 @@ std::optional<Captures> Regex::FindCaptures(absl::string_view text) const {
       regex_.captures(internal::AsSlice(text)));
 }
 
+std::optional<Captures> Regex::FindCapturesAtStart(
+    absl::string_view text) const {
+  return internal::MapOptional<Captures>(
+      regex_.captures_at_start(internal::AsSlice(text)));
+}
+
 Regex::CaptureNamesResult Regex::CaptureNames() const& {
   return CaptureNamesResult(regex_.capture_names());
 }
 
 std::optional<Match> Regex::Find(absl::string_view text) const {
   return internal::MapOptional<Match>(regex_.find(internal::AsSlice(text)));
+}
+
+std::optional<Match> Regex::FindAtStart(absl::string_view text) const {
+  return internal::MapOptional<Match>(
+      regex_.find_at_start(internal::AsSlice(text)));
 }
 
 Regex::FindAllResult Regex::FindAll(absl::string_view text) const& {

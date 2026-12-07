@@ -9,7 +9,7 @@ pub mod regex_rewrite;
 
 macro_rules! error { ($($arg:tt)*) => { eprintln!($($arg)*); }; }
 use num_traits::Num;
-use regex_automata::{meta, util::syntax, MatchKind};
+use regex_automata::{meta, util::syntax, Anchored, Input, MatchKind};
 use std::option::Option;
 use std::sync::Arc;
 
@@ -503,6 +503,19 @@ impl Regex {
         )
     }
 
+    pub fn find_at_start<'h>(&self, haystack: &'h [u8]) -> Option<Match<'h>> {
+        self.inner.as_ref().map_or_else(
+            || {
+                error!("Use of moved-from Regex");
+                None
+            },
+            |i| {
+                let input = Input::new(haystack).anchored(Anchored::Yes);
+                i.find(input).map(|m| Match::new(haystack, m.start(), m.end()))
+            },
+        )
+    }
+
     pub fn find_iter<'r, 'h>(&'r self, haystack: &'h [u8]) -> Matches<'r, 'h> {
         self.inner.as_ref().map_or_else(
             || {
@@ -522,6 +535,25 @@ impl Regex {
             |i| {
                 let mut caps = i.create_captures();
                 i.captures(haystack, &mut caps);
+                if caps.is_match() {
+                    Some(Captures::new(haystack, caps))
+                } else {
+                    None
+                }
+            },
+        )
+    }
+
+    pub fn captures_at_start<'h>(&self, haystack: &'h [u8]) -> Option<Captures<'h>> {
+        self.inner.as_ref().map_or_else(
+            || {
+                error!("Use of moved-from Regex");
+                None
+            },
+            |i| {
+                let mut caps = i.create_captures();
+                let input = Input::new(haystack).anchored(Anchored::Yes);
+                i.captures(input, &mut caps);
                 if caps.is_match() {
                     Some(Captures::new(haystack, caps))
                 } else {
@@ -1226,5 +1258,48 @@ mod tests {
         expect_that!(m.as_bytes(), eq(b"hello 123"));
         expect_that!(m.start(), eq(0));
         expect_that!(m.end(), eq(9));
+    }
+
+    #[gtest]
+    fn test_find_at_start() {
+        let r = Regex::new(b"\\d+").unwrap();
+        let m = r.find_at_start(b"123abc").unwrap();
+        expect_that!(m.as_bytes(), eq(b"123"));
+        expect_that!(m.start(), eq(0));
+        expect_that!(m.end(), eq(3));
+        expect_that!(r.find_at_start(b"abc123"), none());
+
+        // Leftmost-first alternation at start.
+        let alt = Regex::new(b"a|ab").unwrap();
+        let m = alt.find_at_start(b"ab").unwrap();
+        expect_that!(m.as_bytes(), eq(b"a"));
+
+        // Multiline ^ still requires matching at byte 0.
+        let ml = Regex::new(b"(?m)^foo").unwrap();
+        expect_that!(ml.find_at_start(b"\nfoo"), none());
+        expect_that!(ml.find_at_start(b"foo\n").map(|m| m.as_bytes()), some(eq(b"foo")));
+
+        // Empty match at start.
+        let empty = Regex::new(b"a*").unwrap();
+        let m = empty.find_at_start(b"bbb").unwrap();
+        expect_that!(m.start(), eq(0));
+        expect_that!(m.end(), eq(0));
+
+        // Moved-from (default) Regex returns None.
+        let moved = Regex::default();
+        expect_that!(moved.find_at_start(b"123"), none());
+    }
+
+    #[gtest]
+    fn test_captures_at_start() {
+        let r = Regex::new(b"(\\w+):(\\d+)").unwrap();
+        let caps = r.captures_at_start(b"foo:42 bar:99").unwrap();
+        expect_that!(caps.get_match().map(|m| m.as_bytes()), some(eq(b"foo:42")));
+        expect_that!(caps.get(1).map(|m| m.as_bytes()), some(eq(b"foo")));
+        expect_that!(caps.get(2).map(|m| m.as_bytes()), some(eq(b"42")));
+        expect_that!(r.captures_at_start(b" foo:42"), none());
+
+        let moved = Regex::default();
+        expect_that!(moved.captures_at_start(b"foo:42"), none());
     }
 }
