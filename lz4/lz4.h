@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <optional>
 #include <utility>
-#include <vector>
 
 #include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
@@ -235,13 +234,6 @@ class MemDecoder {
   absl::StatusOr<size_t> ReadToEnd(VecU8& output);
 
  private:
-  // The inner MemFrameDecoder borrows a byte slice that must live for as long
-  // as the decoder does. This class copies the input data to an owned buffer so
-  // that users don't have to worry about lifetimes. If performance turns out to
-  // be a problem, we can make the decoder use a read-only view of memory owned
-  // by some other object, at the expense of being less ergonomic.
-  std::vector<uint8_t> data_;
-
   rust::frame::MemFrameDecoder decoder_;
 };
 

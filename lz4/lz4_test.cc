@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -393,6 +394,111 @@ TEST(FrameApiTest, MaximumOutputSize) {
 
   // Zero input should still account for frame header + footer, not underflow.
   EXPECT_THAT(frame::MaximumOutputSize(0), AllOf(Gt(0), Lt(kMax)));
+
+  // Non-saturating 8 MiB block size must stay distinct from the 64 KiB default:
+  // 19 (max header) + 4 (1 block header) + 8 MiB + 4 (end mark) = 8,388,635.
+  frame::FrameInfo max8mb_no_checksum_info = {};
+  max8mb_no_checksum_info.block_size = frame::BlockSize::kMax8MB;
+  EXPECT_EQ(frame::MaximumOutputSize(0, max8mb_no_checksum_info),
+            size_t{19 + 4 + 8 * 1024 * 1024 + 4});
+  EXPECT_GT(frame::MaximumOutputSize(0, max8mb_no_checksum_info),
+            frame::MaximumOutputSize(0));
+
+  // Invalid BlockSize falls back safely to the default block size without UB.
+  frame::FrameInfo invalid_block_info = {};
+  invalid_block_info.block_size = static_cast<frame::BlockSize>(0xDEADBEEF);
+  EXPECT_EQ(frame::MaximumOutputSize(original.size(), invalid_block_info),
+            frame::MaximumOutputSize(original.size()));
+}
+
+TEST(FrameApiTest, MemDecoderOutlivesInputBuffer) {
+  absl::string_view original =
+      "Test data. Test data. Test data. Test data. Test data. Test data.";
+  frame::MemEncoder encoder;
+  encoder.Write(original);
+  absl::StatusOr<VecU8> compressed = std::move(encoder).Finish();
+  ASSERT_THAT(compressed, IsOk());
+
+  std::unique_ptr<frame::MemDecoder> decoder;
+  {
+    std::string temp_input(StringViewFromVecU8(*compressed));
+    decoder = std::make_unique<frame::MemDecoder>(temp_input);
+    temp_input.assign(temp_input.size(), '\0');
+  }
+
+  VecU8 decompressed;
+  EXPECT_THAT(decoder->ReadToEnd(decompressed), IsOkAndHolds(original.size()));
+  EXPECT_THAT(StringViewFromVecU8(decompressed), Eq(original));
+}
+
+TEST(FrameApiTest, MemDecoderReadEmptyAndSmallBuffers) {
+  absl::string_view original =
+      "Test data. Test data. Test data. Test data. Test data. Test data.";
+  frame::MemEncoder encoder;
+  encoder.Write(original);
+  absl::StatusOr<VecU8> compressed = std::move(encoder).Finish();
+  ASSERT_THAT(compressed, IsOk());
+
+  frame::MemDecoder decoder(StringViewFromVecU8(*compressed));
+  EXPECT_THAT(decoder.Read(absl::Span<char>()), IsOkAndHolds(0));
+
+  std::string chunk(5, '\0');
+  std::string decompressed;
+  while (true) {
+    absl::StatusOr<size_t> bytes_read = decoder.Read(absl::MakeSpan(chunk));
+    ASSERT_THAT(bytes_read, IsOk());
+    if (*bytes_read == 0) {
+      break;
+    }
+    decompressed.append(chunk.data(), *bytes_read);
+  }
+  EXPECT_THAT(decompressed, Eq(original));
+}
+
+TEST(FrameApiTest, FrameEncoderBufferTooSmall) {
+  absl::string_view original =
+      "Test data. Test data. Test data. Test data. Test data. Test data.";
+  std::string tiny_output(2, '\x5A');
+
+  // Write emits the frame header and fails if `output` cannot fit it.
+  {
+    frame::FrameEncoder encoder;
+    EXPECT_THAT(encoder.Write(original, absl::MakeSpan(tiny_output)),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_EQ(tiny_output, std::string(2, '\x5A'));
+  }
+
+  // Finish fails if `output` cannot fit the flushed compressed block + footer.
+  {
+    frame::FrameEncoder encoder;
+    std::string write_output(1024, '\0');
+    ASSERT_THAT(encoder.Write(original, absl::MakeSpan(write_output)), IsOk());
+    EXPECT_THAT(std::move(encoder).Finish(absl::MakeSpan(tiny_output)),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_EQ(tiny_output, std::string(2, '\x5A'));
+  }
+}
+
+TEST(FrameApiTest, FrameEncoderOverlappingBuffers) {
+  absl::string_view original =
+      "Test data. Test data. Test data. Test data. Test data. Test data.";
+  std::string buffer(frame::MaximumOutputSize(original.size()), '\0');
+  buffer.replace(0, original.size(), original);
+
+  frame::FrameEncoder encoder;
+  absl::StatusOr<size_t> written =
+      encoder.Write(absl::string_view(buffer).substr(0, original.size()),
+                    absl::MakeSpan(buffer));
+  ASSERT_THAT(written, IsOk());
+  absl::StatusOr<size_t> finished =
+      std::move(encoder).Finish(absl::MakeSpan(buffer).subspan(*written));
+  ASSERT_THAT(finished, IsOk());
+
+  frame::MemDecoder decoder(
+      absl::string_view(buffer).substr(0, *written + *finished));
+  VecU8 decompressed;
+  EXPECT_THAT(decoder.ReadToEnd(decompressed), IsOkAndHolds(original.size()));
+  EXPECT_THAT(StringViewFromVecU8(decompressed), Eq(original));
 }
 
 TEST(FrameApiTest, WithFrameInfoRejectsMax8MB) {
