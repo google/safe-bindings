@@ -608,23 +608,24 @@ impl<'a> Default for QuickReader<'a> {
 
 impl<'a> QuickReader<'a> {
     /// Parses the input and computes the ranges of all the start tags.
-    fn collect_ranges(input: &'a str) -> Result<Vec<Range>, String> {
+    fn collect_ranges(input: &'a str, bom_len: usize) -> Result<Vec<Range>, String> {
         let mut reader = PlainReader::<&'a [u8]>::from_str(input);
 
         let mut tag_ranges = Vec::<Range>::new();
         // Stack of the indices of start tag events.
         let mut start_tag_idxs = Vec::<usize>::new();
 
-        let mut start_index = reader.buffer_position();
+        let mut start_index = reader.buffer_position() as usize + bom_len;
         let mut start_event_count: usize = 0;
         loop {
             let event = reader.read_event().map_err(|e| e.to_string())?;
+            let end_index = reader.buffer_position() as usize + bom_len;
             match event {
                 Event::Start(ref b) => {
                     check_name_len(b.name().as_ref())?;
                     tag_ranges.push(Range {
-                        outer_begin: start_index as usize,
-                        inner_begin: reader.buffer_position() as usize,
+                        outer_begin: start_index,
+                        inner_begin: end_index,
                         inner_end: 0,
                         outer_end: 0,
                     });
@@ -639,16 +640,16 @@ impl<'a> QuickReader<'a> {
                     let Some(range) = tag_ranges.get_mut(start_tag_idx) else {
                         return Err(String::from("Error in range tracking algorithm."));
                     };
-                    range.inner_end = start_index as usize;
-                    range.outer_end = reader.buffer_position() as usize;
+                    range.inner_end = start_index;
+                    range.outer_end = end_index;
                 }
                 Event::Empty(ref b) => {
                     check_name_len(b.name().as_ref())?;
                     tag_ranges.push(Range {
-                        outer_begin: start_index as usize,
+                        outer_begin: start_index,
                         inner_begin: 0,
                         inner_end: 0,
-                        outer_end: reader.buffer_position() as usize,
+                        outer_end: end_index,
                     });
                     start_event_count += 1;
                 }
@@ -660,7 +661,7 @@ impl<'a> QuickReader<'a> {
                 }
                 _ => {}
             }
-            start_index = reader.buffer_position();
+            start_index = end_index;
         }
     }
 
@@ -674,7 +675,9 @@ impl<'a> QuickReader<'a> {
         if !is_all_xml_chars(source) {
             return Err(XmlError::invalid_argument("Illegal XML character"));
         }
-        let ranges = if config.xml_substrings { Some(Self::collect_ranges(source)) } else { None };
+        let bom_len = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+        let ranges =
+            if config.xml_substrings { Some(Self::collect_ranges(source, bom_len)) } else { None };
         let reader = if config.ignore_namespaces {
             let mut plain_reader = PlainReader::from_str(source);
             plain_reader.config_mut().expand_empty_elements = config.expand_empty_elements;
@@ -689,7 +692,7 @@ impl<'a> QuickReader<'a> {
             ranges,
             start_event_count: 0,
             yield_xmlns_attributes: config.yield_xmlns_attributes,
-            bom_len: if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 },
+            bom_len,
             last_event_span: Span::default(),
             last_error_position: 0,
         })
