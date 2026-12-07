@@ -522,6 +522,10 @@ lzma_ret lzma_properties_encode(const lzma_filter* filter, uint8_t* props);
 
 // Decodes filter properties from `props` into `filter->options`.
 //
+// `filter->options` need not be initialized on entry (any existing value is not
+// freed) and is always set to nullptr if there are no properties or if an error
+// occurs (when `filter` is non-null).
+//
 // This allocates an options struct (such as lzma_options_lzma or
 // lzma_options_delta) depending on the filter type. The caller must free it
 // using `free()`. Note that a custom allocator is not supported, and

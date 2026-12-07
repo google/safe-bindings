@@ -233,14 +233,24 @@ fn lzma_properties_encode_inner(f: &lzma_filter, props_slice: &mut [u8]) -> lzma
 }
 /// Decode filter properties from `props` into `filter->options`.
 ///
-/// This allocates an `lzma_options_lzma` struct for LZMA1/LZMA2 filters.
-/// The caller must free it using `free()`. Note that a custom allocator
-/// is not supported, and `libc::malloc` is always used. The `allocator`
-/// argument must be NULL.
+/// `filter->options` need not be initialized on entry (any existing value is
+/// not freed) and is always set to null if there are no properties or if an
+/// error occurs (when `filter` is non-null), matching liblzma.
+///
+/// This allocates an options struct (such as `lzma_options_lzma` or
+/// `lzma_options_delta`) depending on the filter type. The caller must free it
+/// using `free()`. Note that a custom allocator is not supported, and
+/// `libc::malloc` is always used. The `allocator` argument must be NULL.
 ///
 /// # Safety
-/// `props` must point to `props_size` bytes.
-/// The memory pointed to by `props` must be initialized.
+/// If `filter` is `Some`, `filter.id` must be initialized; `filter.options` may
+/// be uninitialized (it is overwritten with null without being read, which is
+/// sound under UCG#414 because `lzma_filter` has no drop glue).
+/// If `props_size > 0` and `props` is non-null, `props_size` must be at most
+/// `isize::MAX as usize`, and `props` must point to `props_size` bytes of
+/// initialized memory within a single live allocation, valid for reads and not
+/// mutated (including via `filter` aliasing or concurrent writes) for the
+/// duration of this call.
 #[unsafe(export_name = crate::prefix!(lzma_properties_decode))]
 pub unsafe extern "C" fn lzma_properties_decode(
     filter: Option<&mut lzma_filter>,
@@ -251,6 +261,10 @@ pub unsafe extern "C" fn lzma_properties_decode(
     let Some(f) = filter else {
         return LZMA_PROG_ERROR;
     };
+    // Match liblzma by clearing `options` upfront so it is always null when no
+    // properties are decoded or when any error path returns early.
+    f.options = core::ptr::null_mut();
+
     // Non-null allocator is currently not supported.
     if !allocator.is_null() {
         return LZMA_PROG_ERROR;
@@ -258,8 +272,10 @@ pub unsafe extern "C" fn lzma_properties_decode(
     if props_size > 0 && props.is_null() {
         return LZMA_OPTIONS_ERROR;
     }
-    // SAFETY:
-    // - If `props_size > 0`, `props` points to `props_size` bytes of initialized memory, as required by the safety precondition.
+    // SAFETY: When `props_size > 0`, `props` was checked non-null above, and
+    // per `# Safety` `props_size <= isize::MAX as usize` and `props` points to
+    // `props_size` initialized, unmutated bytes within a single live allocation
+    // for the duration of this call.
     let props = if props_size > 0 {
         unsafe { core::slice::from_raw_parts(props, props_size) }
     } else {
@@ -284,6 +300,10 @@ fn alloc_options<T>(options: T) -> Result<*mut c_void, lzma_ret> {
     Ok(ptr.cast::<c_void>())
 }
 
+/// Decodes filter properties into `f.options`.
+///
+/// Expects the caller to have already cleared `f.options` to null; only
+/// allocating success paths overwrite it.
 fn lzma_properties_decode_inner(f: &mut lzma_filter, props: &[u8]) -> lzma_ret {
     match f.id {
         FILTER_LZMA1 => {
@@ -407,7 +427,6 @@ fn lzma_properties_decode_inner(f: &mut lzma_filter, props: &[u8]) -> lzma_ret {
             if !props.is_empty() {
                 return LZMA_OPTIONS_ERROR;
             }
-            f.options = core::ptr::null_mut();
             LZMA_OK
         }
         ..=VLI_MAX => LZMA_OPTIONS_ERROR,
