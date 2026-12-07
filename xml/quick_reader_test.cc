@@ -1,6 +1,8 @@
 #include "quick_reader.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -1728,6 +1730,20 @@ static_assert(kIsMoveOnlyNothrow<QuickReader::PI>);
 static_assert(kIsMoveOnlyNothrow<QuickReader::DocType>);
 static_assert(kIsMoveOnlyNothrow<QuickReader::GeneralRef>);
 
+template <typename T>
+concept CanCallLvalueNextEvent = requires(T& t) { t.NextEvent(); };
+template <typename T>
+concept CanCallRvalueNextEvent = requires(T t) { std::move(t).NextEvent(); };
+template <typename T>
+concept CanCallLvalueNextAttribute = requires(T& t) { t.NextAttribute(); };
+template <typename T>
+concept CanCallRvalueNextAttribute =
+    requires(T t) { std::move(t).NextAttribute(); };
+
+static_assert(CanCallLvalueNextEvent<QuickReader>);
+static_assert(!CanCallRvalueNextEvent<QuickReader>);
+static_assert(CanCallLvalueNextAttribute<QuickReader::Attributes>);
+static_assert(!CanCallRvalueNextAttribute<QuickReader::Attributes>);
 // Verifies that move-assigning into an engaged handle immediately releases the
 // destination's prior Rust state rather than swapping it into the moved-from
 // source (which could outlive the destination's owning QuickReader).
@@ -1791,19 +1807,20 @@ TEST(QuickReaderTest,
     // Deterministically verify that moved-from shells were reset rather than
     // receiving `<inner>`'s prior borrows (including the unconsumed `b='2'`
     // attribute) via `crubit::MemSwap`.
+    // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(outer_start.name.LocalName().empty());
     EXPECT_THAT(outer_start.name.ResolvedNamespace(),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
     EXPECT_EQ(outer_start.inner_xml, std::nullopt);
     EXPECT_EQ(outer_start.outer_xml, std::nullopt);
-    absl::StatusOr<std::optional<QuickReader::Attribute>> moved_from_attr =
-        outer_start.attributes.NextAttribute();
-    ASSERT_THAT(moved_from_attr, IsOk());
-    EXPECT_FALSE(moved_from_attr->has_value());
+    EXPECT_THAT(outer_start.attributes.NextAttribute(),
+                StatusIs(absl::StatusCode::kInternal));
     EXPECT_TRUE((*outer_attr)->Value().empty());
     EXPECT_THAT((*outer_attr)->ResolvedNamespace(),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
+    // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(outer_text.data.Content().empty());
+    // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(outer_ref.data.Content().empty());
     EXPECT_TRUE(outer_ref.expanded.empty());
   }
@@ -1860,7 +1877,8 @@ TEST(QuickReaderTest, SelfMoveAssignmentPreservesHandlesAndReader) {
   QuickReader::Text& text_self = text;
   text = std::move(text_self);
   EXPECT_EQ(text.data.Content(), "body_text");
-  text.data = std::move(data_self);
+  QuickReader::Data& data_self_again = text.data;
+  text.data = std::move(data_self_again);
   EXPECT_EQ(text.data.Content(), "body_text");
 
   absl::StatusOr<QuickReader::Event> ev3 = reader.NextEvent();
@@ -1878,6 +1896,274 @@ TEST(QuickReaderTest, SelfMoveAssignmentPreservesHandlesAndReader) {
   QuickReader::End& end_self = end;
   end = std::move(end_self);
   EXPECT_EQ(end.name.QualifiedName(), "p:root");
+}
+
+TEST(QuickReaderTest, AttributeEmptyViewsAndMalformedColonNames) {
+  absl::StatusOr<QuickReader> reader_or =
+      QuickReader::CreateOwning("<root :a='' b:='' :='' p:k='v'/>");
+  ASSERT_THAT(reader_or, IsOk());
+  QuickReader reader = *std::move(reader_or);
+  absl::StatusOr<QuickReader::Event> ev = reader.NextEvent();
+  ASSERT_THAT(ev, IsOk());
+  QuickReader::Start start = std::move(std::get<QuickReader::Start>(*ev));
+
+  // :a -> empty prefix (invalid), local "a" (valid), empty value.
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a1 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a1, IsOk());
+  ASSERT_TRUE(a1->has_value());
+  EXPECT_EQ((*a1)->QualifiedName(), ":a");
+  EXPECT_EQ((*a1)->LocalName(), "a");
+  ASSERT_TRUE((*a1)->NamespacePrefix().has_value());
+  EXPECT_EQ(*(*a1)->NamespacePrefix(), "");
+  EXPECT_EQ((*a1)->Value(), "");
+  EXPECT_TRUE((*a1)->LocalNameValid());
+  EXPECT_FALSE((*a1)->PrefixValid());
+
+  // b: -> prefix "b" (valid), empty local name (invalid).
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a2 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a2, IsOk());
+  ASSERT_TRUE(a2->has_value());
+  EXPECT_EQ((*a2)->LocalName(), "");
+  EXPECT_EQ((*a2)->NamespacePrefix(), "b");
+  EXPECT_FALSE((*a2)->LocalNameValid());
+  EXPECT_TRUE((*a2)->PrefixValid());
+
+  // : -> empty prefix (invalid), empty local name (invalid).
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a3 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a3, IsOk());
+  ASSERT_TRUE(a3->has_value());
+  EXPECT_EQ((*a3)->LocalName(), "");
+  ASSERT_TRUE((*a3)->NamespacePrefix().has_value());
+  EXPECT_EQ(*(*a3)->NamespacePrefix(), "");
+  EXPECT_FALSE((*a3)->LocalNameValid());
+  EXPECT_FALSE((*a3)->PrefixValid());
+
+  // p:k -> views point directly inside QualifiedName() without extra copies.
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a4 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a4, IsOk());
+  ASSERT_TRUE(a4->has_value());
+  absl::string_view qn = (*a4)->QualifiedName();
+  absl::string_view ln = (*a4)->LocalName();
+  std::optional<absl::string_view> pref = (*a4)->NamespacePrefix();
+  absl::string_view val = (*a4)->Value();
+  EXPECT_EQ(qn, "p:k");
+  EXPECT_EQ(ln, "k");
+  ASSERT_TRUE(pref.has_value());
+  EXPECT_EQ(*pref, "p");
+  EXPECT_EQ(val, "v");
+  EXPECT_EQ(pref->data(), qn.data());
+  EXPECT_EQ(ln.data(), qn.substr(2).data());
+}
+
+TEST(QuickReaderTest, MovedFromHandlesClearDeterministicState) {
+  absl::StatusOr<QuickReader> reader_or =
+      QuickReader::CreateOwning("<p:root a='1'>txt</p:root>");
+  ASSERT_THAT(reader_or, IsOk());
+  QuickReader reader = *std::move(reader_or);
+  absl::StatusOr<QuickReader::Event> ev = reader.NextEvent();
+  ASSERT_THAT(ev, IsOk());
+  QuickReader::Start start = std::move(std::get<QuickReader::Start>(*ev));
+
+  QuickReader::Start moved_start = std::move(start);
+  // NOLINTNEXTLINE(bugprone-use-after-move)
+  EXPECT_EQ(start.inner_xml, std::nullopt);
+  EXPECT_EQ(start.outer_xml, std::nullopt);
+  EXPECT_FALSE(start.self_closing);
+  EXPECT_EQ(start.name.QualifiedName(), "");
+  EXPECT_EQ(start.name.LocalName(), "");
+  EXPECT_EQ(start.name.NamespacePrefix(), std::nullopt);
+  EXPECT_FALSE(start.name.LocalNameValid());
+  EXPECT_FALSE(start.name.PrefixValid());
+  EXPECT_THAT(start.name.ResolvedNamespace(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(start.attributes.NextAttribute(),
+              StatusIs(absl::StatusCode::kInternal));
+
+  EXPECT_EQ(moved_start.name.QualifiedName(), "p:root");
+  EXPECT_EQ(moved_start.name.LocalName(), "root");
+  EXPECT_EQ(moved_start.name.NamespacePrefix(), "p");
+}
+
+TEST(QuickReaderTest, SubtreeSubstringsEmptyOpenTagAndUtf8BomOffsets) {
+  const std::string empty_open = "<a></a>";
+  absl::StatusOr<QuickReader> reader1_or =
+      QuickReader::CreateBorrowing(empty_open);
+  ASSERT_THAT(reader1_or, IsOk());
+  QuickReader reader1 = *std::move(reader1_or);
+  absl::StatusOr<QuickReader::Event> ev1 = reader1.NextEvent();
+  ASSERT_THAT(ev1, IsOk());
+  QuickReader::Start start1 = std::move(std::get<QuickReader::Start>(*ev1));
+  ASSERT_TRUE(start1.outer_xml.has_value());
+  ASSERT_TRUE(start1.inner_xml.has_value());
+  EXPECT_EQ(*start1.outer_xml, "<a></a>");
+  EXPECT_EQ(*start1.inner_xml, "");
+  EXPECT_EQ(start1.inner_xml->data(),
+            absl::string_view(empty_open).substr(3, 0).data());
+
+  absl::StatusOr<QuickReader> reader2_or =
+      QuickReader::CreateOwning("\xEF\xBB\xBF<é>x</é>");
+  ASSERT_THAT(reader2_or, IsOk());
+  QuickReader reader2 = *std::move(reader2_or);
+  absl::StatusOr<QuickReader::Event> ev2 = reader2.NextEvent();
+  ASSERT_THAT(ev2, IsOk());
+  QuickReader::Start start2 = std::move(std::get<QuickReader::Start>(*ev2));
+  EXPECT_EQ(start2.outer_xml, "<é>x</é>");
+  EXPECT_EQ(start2.inner_xml, "x");
+}
+
+TEST(QuickReaderTest,
+     CreateOwningPreservesBackingXmlAcrossEarlyReaderDestruction) {
+  static constexpr absl::string_view kFirstXml =
+      "<p:root xmlns:p='urn:ns' k='v' a='1\r\n2'>hello\r\nworld</p:root>";
+  std::optional<QuickReader> reader;
+  {
+    absl::StatusOr<QuickReader> created =
+        QuickReader::CreateOwning(std::string(kFirstXml));
+    ASSERT_THAT(created, IsOk());
+    reader.emplace(*std::move(created));
+  }
+
+  absl::StatusOr<QuickReader::Event> ev1 = reader->NextEvent();
+  ASSERT_THAT(ev1, IsOk());
+  QuickReader::Start start = std::move(std::get<QuickReader::Start>(*ev1));
+  QuickReader::Name extracted_name = std::move(start.name);
+  const absl::string_view pre_qn = extracted_name.QualifiedName();
+  QuickReader::Attributes extracted_attrs = std::move(start.attributes);
+
+  // Materialize one Attribute before overwriting `*reader`, leaving the rest
+  // unconsumed in `extracted_attrs`.
+  absl::StatusOr<std::optional<QuickReader::Attribute>> early_attr =
+      extracted_attrs.NextAttribute();
+  ASSERT_THAT(early_attr, IsOk());
+  ASSERT_TRUE(early_attr->has_value());
+  const absl::string_view pre_attr_val = (*early_attr)->Value();
+
+  absl::StatusOr<QuickReader::Event> ev2 = reader->NextEvent();
+  ASSERT_THAT(ev2, IsOk());
+  QuickReader::Text text = std::move(std::get<QuickReader::Text>(*ev2));
+
+  absl::StatusOr<QuickReader::Event> ev3 = reader->NextEvent();
+  ASSERT_THAT(ev3, IsOk());
+  QuickReader::End end = std::move(std::get<QuickReader::End>(*ev3));
+
+  // Move-assign a brand-new CreateOwning reader over `*reader` before
+  // destroying `reader`, while handles/views from the first XML remain live.
+  absl::StatusOr<QuickReader> replacement =
+      QuickReader::CreateOwning("<other k='2'>replacement_body</other>");
+  ASSERT_THAT(replacement, IsOk());
+  *reader = *std::move(replacement);
+  absl::StatusOr<QuickReader::Event> rep_ev = reader->NextEvent();
+  ASSERT_THAT(rep_ev, IsOk());
+  EXPECT_EQ(std::get<QuickReader::Start>(*rep_ev).name.LocalName(), "other");
+  reader.reset();
+
+  QuickReader::Start& start_self = start;
+  start = std::move(start_self);
+
+  EXPECT_EQ(start.outer_xml, kFirstXml);
+  EXPECT_EQ(start.inner_xml, "hello\r\nworld");
+  EXPECT_EQ(pre_qn, "p:root");
+  EXPECT_EQ(extracted_name.QualifiedName(), "p:root");
+  EXPECT_EQ(extracted_name.LocalName(), "root");
+  EXPECT_EQ(extracted_name.NamespacePrefix(), "p");
+  EXPECT_EQ(end.name.QualifiedName(), "p:root");
+
+  EXPECT_EQ((*early_attr)->QualifiedName(), "k");
+  EXPECT_EQ(pre_attr_val, "v");
+
+  absl::StatusOr<std::optional<QuickReader::Attribute>> attr =
+      extracted_attrs.NextAttribute();
+  ASSERT_THAT(attr, IsOk());
+  ASSERT_TRUE(attr->has_value());
+  EXPECT_EQ((*attr)->QualifiedName(), "a");
+  EXPECT_EQ((*attr)->Value(), "1 2");
+  absl::StatusOr<std::optional<QuickReader::Attribute>> attr_eof =
+      extracted_attrs.NextAttribute();
+  ASSERT_THAT(attr_eof, IsOk());
+  EXPECT_FALSE(attr_eof->has_value());
+
+  EXPECT_EQ(text.data.Content(), "hello\nworld");
+}
+
+QuickReader::Config ConfigFromBits(uint8_t bits) {
+  return QuickReader::Config{
+      .xml_substrings = (bits & 1) != 0,
+      .ignore_namespaces = (bits & 2) != 0,
+      .expand_empty_elements = (bits & 4) != 0,
+      .yield_xmlns_attributes = (bits & 8) != 0,
+  };
+}
+
+TEST(QuickReaderTest, EmptyTagNamesNeverTriggerInternalErrorAcrossConfigs) {
+  static constexpr absl::string_view kWellFormedInputs[] = {
+      "< ><a/></>",
+      "< ><b></b></>",
+      "< />",
+  };
+  for (uint8_t bits = 0; bits < 16; ++bits) {
+    const QuickReader::Config cfg = ConfigFromBits(bits);
+    for (absl::string_view xml : kWellFormedInputs) {
+      absl::StatusOr<QuickReader> reader_or =
+          QuickReader::CreateBorrowingWithConfig(xml, cfg);
+      ASSERT_THAT(reader_or, IsOk());
+      QuickReader reader = *std::move(reader_or);
+      size_t empty_starts = 0;
+      size_t empty_ends = 0;
+      while (true) {
+        absl::StatusOr<QuickReader::Event> ev = reader.NextEvent();
+        ASSERT_THAT(ev, IsOk());
+        if (std::holds_alternative<QuickReader::Eof>(*ev)) {
+          break;
+        }
+        if (auto* s = std::get_if<QuickReader::Start>(&*ev)) {
+          if (s->name.QualifiedName().empty()) {
+            EXPECT_EQ(s->name.QualifiedName(), "");
+            EXPECT_FALSE(s->name.LocalNameValid());
+            ++empty_starts;
+          }
+        } else if (auto* e = std::get_if<QuickReader::End>(&*ev)) {
+          if (e->name.QualifiedName().empty()) {
+            EXPECT_EQ(e->name.QualifiedName(), "");
+            EXPECT_FALSE(e->name.LocalNameValid());
+            ++empty_ends;
+          }
+        }
+      }
+      EXPECT_EQ(empty_starts, 1);
+      const size_t expected_empty_ends =
+          (xml == "< />" && !cfg.expand_empty_elements) ? 0 : 1;
+      EXPECT_EQ(empty_ends, expected_empty_ends);
+    }
+
+    // Unclosed outer `< >` followed by self-closing `< />`.
+    absl::StatusOr<QuickReader> unclosed =
+        QuickReader::CreateBorrowingWithConfig("< >< />", cfg);
+    ASSERT_THAT(unclosed, IsOk());
+    size_t unclosed_empty_ends = 0;
+    while (true) {
+      absl::StatusOr<QuickReader::Event> ev = unclosed->NextEvent();
+      if (!ev.ok()) {
+        EXPECT_NE(ev.status().code(), absl::StatusCode::kInternal);
+        EXPECT_EQ(ev.status().code(), absl::StatusCode::kInvalidArgument);
+        break;
+      }
+      if (std::holds_alternative<QuickReader::Eof>(*ev)) {
+        break;
+      }
+      if (auto* e = std::get_if<QuickReader::End>(&*ev)) {
+        EXPECT_EQ(e->name.QualifiedName(), "");
+        EXPECT_FALSE(e->name.LocalNameValid());
+        ++unclosed_empty_ends;
+      }
+    }
+    if (!cfg.xml_substrings && cfg.expand_empty_elements) {
+      EXPECT_EQ(unclosed_empty_ends, 1);
+    }
+  }
 }
 
 }  // namespace
