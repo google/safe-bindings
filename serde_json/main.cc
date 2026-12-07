@@ -33,6 +33,13 @@ int main(int argc, char** argv) {
                        json, {.sort_keys = true, .trailing_newline = true})
                        .as_str());
 
+  std::cout << "Spaced JSON: "
+            << std::string_view(
+                   rust::ToString(
+                       json, {.sort_keys = true, .spaced = true})
+                       .as_str())
+            << "\n";
+
   if (auto name = json["name"].as_str(); name.has_value()) {
     std::cout << "Name: " << std::string_view(*name) << std::endl;
   }

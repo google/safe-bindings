@@ -15,6 +15,10 @@
 //! values. C++ users must ensure references are not reused after mutation/destruction.
 
 use ref_cast::RefCast;
+use serde::Serialize;
+use serde_json::ser::Formatter;
+use serde_json::Serializer;
+use std::io::{self, Write};
 use std::ops::{Index, IndexMut};
 
 pub type Status = Result<(), String>;
@@ -52,6 +56,40 @@ pub fn parse(data: &[u8]) -> StatusOr<Value> {
 
 type ToStringResult = String;
 
+/// A custom JSON formatter that inserts spaces after colons and commas.
+struct SpacedFormatter;
+
+impl Formatter for SpacedFormatter {
+    fn begin_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        writer.write_all(b": ")
+    }
+
+    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+}
+
 /// Formatting options for `ToString`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +99,8 @@ pub struct ToStringOptions {
     pub sort_keys: bool,
     /// If true, appends a trailing `\n` to the serialized JSON string.
     pub trailing_newline: bool,
+    /// If true, inserts spaces after `:` and `,` (e.g. `{"a": 1, "b": [2, 3]}`).
+    pub spaced: bool,
 }
 
 /// Serializes the given [Value] to a string of JSON.
@@ -69,7 +109,7 @@ pub fn to_string(value: &Value) -> ToStringResult {
     to_string_with_options(value, ToStringOptions::default())
 }
 
-/// Serializes the given [Value] to a compact string of JSON according to `options` without
+/// Serializes the given [Value] to a single-line string of JSON according to `options` without
 /// mutating `value`.
 #[must_use]
 #[crubit_annotate::must_bind]
@@ -86,9 +126,15 @@ pub fn to_string_with_options(value: &Value, options: ToStringOptions) -> ToStri
     // Serialization can fail if:
     // - the value is not valid JSON, e.g. contains non-string keys or infinite numbers -->
     //   impossible for serde_json::Value, which represents any _valid_ JSON value
-    // - the underlying buffer errors on write --> impossible for `String`
-    let mut serialized =
-        serde_json::to_string(target).expect("Value is guaranteed to be serializable to JSON");
+    // - the underlying buffer errors on write --> impossible for `Vec<u8>` / `String`
+    let mut serialized = if options.spaced {
+        let mut buf = Vec::with_capacity(128);
+        let mut serializer = Serializer::with_formatter(&mut buf, SpacedFormatter);
+        target.serialize(&mut serializer).expect("Value is guaranteed to be serializable to JSON");
+        String::from_utf8(buf).expect("serde_json always produces valid UTF-8")
+    } else {
+        serde_json::to_string(target).expect("Value is guaranteed to be serializable to JSON")
+    };
     if options.trailing_newline {
         serialized.push('\n');
     }
