@@ -908,3 +908,1262 @@ pub fn get_xml_encoding(input: &[u8]) -> Option<Vec<u8>> {
         buf.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_expand() {
+        expect_eq!(expand(b"amp").unwrap(), b"&");
+        expect_eq!(expand(b"lt").unwrap(), b"<");
+        expect_eq!(expand(b"gt").unwrap(), b">");
+        expect_eq!(expand(b"quot").unwrap(), b"\"");
+        expect_eq!(expand(b"apos").unwrap(), b"'");
+        expect_eq!(expand(b"user-defined-entity").unwrap(), b""); // User defined entities are
+                                                                  // ignored.
+        expect_eq!(expand(b"a").unwrap(), b"");
+        expect_eq!(expand(b"#60").unwrap(), b"<");
+        expect_eq!(expand(b"#x3c").unwrap(), b"<");
+        // Legal whitespace characters (#x9, #xA, #xD).
+        expect_eq!(expand(b"#9").unwrap(), b"\t");
+        expect_eq!(expand(b"#x9").unwrap(), b"\t");
+        expect_eq!(expand(b"#10").unwrap(), b"\n");
+        expect_eq!(expand(b"#xa").unwrap(), b"\n");
+        expect_eq!(expand(b"#13").unwrap(), b"\r");
+        expect_eq!(expand(b"#xd").unwrap(), b"\r");
+        // high codepoint
+        expect_eq!(expand(b"#129408").unwrap(), "🦀".as_bytes()); // 0x1F980
+        expect_eq!(expand(b"#x1f980").unwrap(), "🦀".as_bytes());
+
+        // Malformed and out-of-range character references.
+        expect_true!(expand(b"#X3c").is_err()); // The 'x' prefix for hex entities must be
+                                                // lowercase.
+        expect_true!(expand(b"#").is_err());
+        expect_true!(expand(b"#x").is_err());
+        expect_true!(expand(b"").is_err());
+        expect_true!(expand(b"#x110000").is_err()); // out of range
+        expect_true!(expand(b"#xD800").is_err()); // surrogate
+        expect_true!(expand(b"#+0").is_err()); // invalid syntax with signs
+        expect_true!(expand(b"#-0").is_err());
+
+        // Illegal XML 1.0 character references.
+        expect_true!(expand(b"#0").is_err());
+        expect_true!(expand(b"#x0").is_err());
+        expect_true!(expand(b"#1").is_err());
+        expect_true!(expand(b"#x8").is_err());
+        expect_true!(expand(b"#xb").is_err());
+        expect_true!(expand(b"#xc").is_err());
+        expect_true!(expand(b"#xe").is_err());
+        expect_true!(expand(b"#x1f").is_err());
+        expect_true!(expand(b"#xfffe").is_err());
+        expect_true!(expand(b"#xffff").is_err());
+    }
+
+    #[gtest]
+    fn test_normalize_whitespace() -> Result<()> {
+        let xml = "<a empty='' whitespace='  \t\n\r' separated='\tx  y\n\r\nz \r'/>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        let mut attrs = event.attrs();
+        for value in ["", "     ", " x  y  z  "] {
+            let opt_attribute = attrs.next();
+            verify_true!(opt_attribute.is_some())?;
+            let attribute = opt_attribute.unwrap();
+            verify_true!(attribute.is_ok())?;
+            expect_eq!(attribute.unwrap().value.as_slice(), value.as_bytes());
+        }
+        verify_true!(attrs.next().is_none())?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_tag_name_valid() -> Result<()> {
+        let xml = "<nejnezdevětadevadesáteroroznásobovávatelnější:dům><ušomic-žlababa/></nejnezdevětadevadesáteroroznásobovávatelnější:dům>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        expect_eq!(event.local_name().as_slice(), "dům".as_bytes());
+        expect_true!(event.local_name_valid);
+        expect_true!(event.prefix_valid);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        expect_eq!(event.local_name().as_slice(), "ušomic-žlababa".as_bytes());
+        expect_true!(event.local_name_valid);
+        expect_true!(event.prefix_valid);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::End)?;
+        expect_eq!(event.local_name().as_slice(), "dům".as_bytes());
+        expect_true!(event.local_name_valid);
+        expect_true!(event.prefix_valid);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_tag_name_invalid() -> Result<()> {
+        let xml = "<1foo:-bar><:-/></1foo:-bar>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        expect_eq!(event.local_name().as_slice(), "-bar".as_bytes());
+        expect_false!(event.local_name_valid);
+        expect_false!(event.prefix_valid);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        expect_eq!(event.local_name().as_slice(), "-".as_bytes());
+        expect_false!(event.local_name_valid);
+        expect_false!(event.prefix_valid);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::End)?;
+        expect_eq!(event.local_name().as_slice(), "-bar".as_bytes());
+        expect_false!(event.local_name_valid);
+        expect_false!(event.prefix_valid);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_attribute_name_valid() -> Result<()> {
+        let xml = "<a foo='' _bar='' âge:你好=''/>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        // <test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        let mut attrs = event.attrs();
+        for (prefix, local) in [(None, "foo"), (None, "_bar"), (Some("âge"), "你好")] {
+            let opt_attribute = attrs.next();
+            verify_true!(opt_attribute.is_some())?;
+            let attribute = opt_attribute.unwrap();
+            verify_true!(attribute.is_ok())?;
+            let attribute = attribute.unwrap();
+            match prefix {
+                None => expect_false!(attribute.namespace_prefix().is_some()),
+                Some(prefix) => {
+                    expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes())
+                }
+            }
+            expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+            expect_true!(attribute.local_name_valid);
+            expect_true!(attribute.prefix_valid);
+        }
+        verify_true!(attrs.next().is_none())?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_attribute_local_name_invalid() -> Result<()> {
+        let xml = "<a 1foo='' -bar='' blah::='' xml::='' foo:bar:baz=''/>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        // <test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        let mut attrs = event.attrs();
+        for (prefix, local) in [
+            (None, "1foo"),
+            (None, "-bar"),
+            (Some("blah"), ":"),
+            (Some("xml"), ":"),
+            (Some("foo"), "bar:baz"),
+        ] {
+            let opt_attribute = attrs.next();
+            verify_true!(opt_attribute.is_some())?;
+            let attribute = opt_attribute.unwrap();
+            verify_true!(attribute.is_ok())?;
+            let attribute = attribute.unwrap();
+            match prefix {
+                None => verify_false!(attribute.namespace_prefix().is_some())?,
+                Some(prefix) => {
+                    expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes())
+                }
+            }
+            expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+            expect_false!(attribute.local_name_valid);
+            expect_eq!(attribute.prefix_valid, true);
+        }
+        verify_true!(attrs.next().is_none())?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_attribute_name_prefix_invalid() -> Result<()> {
+        let xml = "<a :-=''/>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        // <test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        let mut attrs = event.attrs();
+        let prefix = "";
+        let local = "-";
+        let opt_attribute = attrs.next();
+        verify_true!(opt_attribute.is_some())?;
+        let attribute = opt_attribute.unwrap();
+        verify_true!(attribute.is_ok())?;
+        let attribute = attribute.unwrap();
+        verify_true!(attribute.namespace_prefix().is_some())?;
+        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes());
+        expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+        expect_false!(attribute.local_name_valid);
+        expect_eq!(attribute.prefix_valid, false);
+        verify_true!(attrs.next().is_none())?;
+        Ok(())
+    }
+
+    /// Reads all events of `xml` and returns the span of each one, including `Eof`.
+    fn event_spans(xml: &str, config: ReaderConfig) -> Result<Vec<(EventType, Span)>> {
+        let mut reader = QuickReader::create_with_config(xml, config).unwrap();
+        let mut spans = Vec::new();
+        loop {
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event_type = event.unwrap().event_type();
+            spans.push((event_type, reader.last_event_span()));
+            if event_type == EventType::Eof {
+                return Ok(spans);
+            }
+        }
+    }
+
+    #[gtest]
+    fn test_last_event_span() -> Result<()> {
+        expect_eq!(
+            event_spans("<a x='1'>t&amp;<b/></a>", ReaderConfig::default())?,
+            vec![
+                (EventType::Start, Span { begin: 0, end: 9 }),
+                (EventType::Text, Span { begin: 9, end: 10 }),
+                (EventType::GeneralRef, Span { begin: 10, end: 15 }),
+                (EventType::Empty, Span { begin: 15, end: 19 }),
+                (EventType::End, Span { begin: 19, end: 23 }),
+                (EventType::Eof, Span { begin: 23, end: 23 }),
+            ]
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_last_event_span_counts_byte_order_mark() -> Result<()> {
+        expect_eq!(
+            event_spans("\u{FEFF}<a/>", ReaderConfig::default())?,
+            vec![
+                (EventType::Empty, Span { begin: 3, end: 7 }),
+                (EventType::Eof, Span { begin: 7, end: 7 }),
+            ]
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_last_error_position() -> Result<()> {
+        let long_tag = format!("<a><{}/></a>", "b".repeat(50001));
+        for (xml, position) in [
+            ("<a>\n<b", 4),
+            ("\u{FEFF}<a>\n<b", 7),
+            (long_tag.as_str(), 3),
+            ("<a>\n&#0;</a>", 4),
+            ("<a>\n<b xmlns:xmlns='x'/></a>", 4),
+        ] {
+            let mut reader = QuickReader::create(xml).unwrap();
+            expect_eq!(reader.last_error_position(), 0);
+            let error = loop {
+                match reader.next_event() {
+                    Ok(event) => verify_ne!(event.event_type(), EventType::Eof)?,
+                    Err(error) => break error,
+                }
+            };
+            expect_eq!(error.code, XmlErrorCode::InvalidArgument);
+            expect_eq!(reader.last_error_position(), position, "{xml:?}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_smoke() -> Result<()> {
+        let xml = "<test b='c'>inner</test>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        // <test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        expect_true!(event.local_name_valid);
+        expect_true!(event.prefix_valid);
+        let mut attrs = event.attrs();
+        let opt_attribute = attrs.next();
+        verify_true!(opt_attribute.is_some())?;
+        let attribute = opt_attribute.unwrap();
+        verify_true!(attribute.is_ok())?;
+        expect_eq!(
+            attribute.unwrap(),
+            Attribute {
+                key: Vec::<u8>::from(b"b".as_slice()),
+                value: Vec::<u8>::from(b"c".as_slice()),
+                local_name_valid: true,
+                prefix_valid: true,
+            }
+        );
+        let opt_attribute = attrs.next();
+        expect_true!(opt_attribute.is_none());
+
+        // inner
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Text)?;
+        expect_eq!(event.content().as_slice(), b"inner".as_slice());
+
+        // </test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::End)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        expect_true!(event.local_name_valid);
+        expect_true!(event.prefix_valid);
+
+        // EOF
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Eof);
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_entities_in_attributes() -> Result<()> {
+        let xml = "<test valid='&lt;+&#60;+&#x3c;' missingsemicolon='blah&lt' unsupported='&userdefined;' bom='\u{FEFF}&lt;&lt;' doublebom='\u{FEFF}\u{FEFF}&amp;'/>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        // <test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        let mut attrs = event.attrs();
+
+        for (expected_key, expected_value) in [
+            ("valid", "<+<+<"),
+            ("missingsemicolon", "blah&lt"),
+            ("unsupported", "&userdefined;"),
+            ("bom", "\u{FEFF}<<"),
+            ("doublebom", "\u{FEFF}\u{FEFF}&"),
+        ] {
+            let opt_attribute = attrs.next();
+            verify_true!(opt_attribute.is_some())?;
+            let attribute = opt_attribute.unwrap();
+            verify_true!(attribute.is_ok())?;
+            let attribute = attribute.unwrap();
+            expect_eq!(attribute.key.as_slice(), expected_key.as_bytes());
+            expect_eq!(attribute.value.as_slice(), expected_value.as_bytes());
+        }
+
+        let opt_attribute = attrs.next();
+        expect_true!(opt_attribute.is_none());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_namespace() -> Result<()> {
+        let xml = "<some:test other:b='c' xmlns:some='http://some.org' xmlns:other='http://other.com' xmlns='example' xmlns:-='invalid'>inner</some:test>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        // <some:test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        verify_true!(event.namespace_prefix().is_some())?;
+        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
+        let qname = event.qname();
+        // The mut borrow of `reader` via `event` needs to stop before the next borrow below (in the
+        // `resolve_tag` call), so we also need to extract the attributes from the event now.
+        let attr_pairs: Vec<Result<Attribute, Vec<u8>>> = event.attrs().collect();
+        let resolved_tag = reader.resolve_tag(&qname);
+        verify_true!(resolved_tag.is_ok())?;
+        let resolved_tag = resolved_tag.unwrap();
+        expect_eq!(
+            resolved_tag,
+            ResolvedName {
+                namespace_uri: Vec::<u8>::from(b"http://some.org".as_slice()),
+                local_name: Vec::<u8>::from(b"test".as_slice()),
+            }
+        );
+
+        // Attributes
+        let mut attr_iter = attr_pairs.into_iter();
+        let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
+        verify_true!(attribute.is_ok())?;
+        let attribute = attribute.unwrap();
+        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
+        verify_true!(attribute.namespace_prefix().is_some())?;
+        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        verify_true!(resolved_attr.is_ok())?;
+        let resolved_attr = resolved_attr.unwrap();
+        expect_eq!(
+            resolved_attr,
+            ResolvedName {
+                namespace_uri: Vec::<u8>::from(b"http://other.com".as_slice()),
+                local_name: Vec::<u8>::from(b"b".as_slice()),
+            }
+        );
+        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
+        verify_true!(attribute.is_ok())?;
+        let attribute = attribute.unwrap();
+        // The `xmlns:-` attribute's local name is invalid, so it is not part of namespace
+        // resolution and thus returned among the other attributes.
+        expect_eq!(attribute.local_name().as_slice(), b"-".as_slice());
+        expect_that!(attr_iter.next(), pat!(None));
+
+        // inner
+        let event = match reader.next_event() {
+            Ok(event) => event,
+            Err(err) => {
+                return fail!(
+                    "Failed to read next event: {}",
+                    String::from_utf8_lossy(err.message.as_slice())
+                );
+            }
+        };
+        verify_eq!(event.event_type(), EventType::Text)?;
+
+        // </some:test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::End)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        verify_true!(event.namespace_prefix().is_some())?;
+        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
+        let qname = event.qname();
+        let resolved_tag = reader.resolve_tag(&qname);
+        verify_true!(resolved_tag.is_ok())?;
+        let resolved_tag = resolved_tag.unwrap();
+        expect_eq!(
+            resolved_tag,
+            ResolvedName {
+                namespace_uri: Vec::<u8>::from(b"http://some.org".as_slice()),
+                local_name: Vec::<u8>::from(b"test".as_slice()),
+            }
+        );
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_namespace_ignored() -> Result<()> {
+        let xml = "<some:test other:b='c' xmlns:some='http://some.org' xmlns:other='http://other.com' xmlns='example' xmlns:-='invalid'>inner</some:test>";
+        let mut reader = QuickReader::create_with_config(
+            xml,
+            ReaderConfig { ignore_namespaces: true, ..Default::default() },
+        )
+        .unwrap();
+
+        // <some:test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        verify_true!(event.namespace_prefix().is_some())?;
+        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
+        let qname = event.qname();
+        let attr_pairs: Vec<Result<Attribute, Vec<u8>>> = event.attrs().collect();
+        let resolved_tag = reader.resolve_tag(&qname);
+        expect_false!(resolved_tag.is_ok());
+
+        // Attributes
+        let mut attr_iter = attr_pairs.into_iter();
+        let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
+        verify_true!(attribute.is_ok())?;
+        let attribute = attribute.unwrap();
+        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
+        verify_true!(attribute.namespace_prefix().is_some())?;
+        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        expect_false!(resolved_attr.is_ok());
+        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        for (key, value, prefix_valid, local_name_valid) in [
+            (b"xmlns:some".as_slice(), b"http://some.org".as_slice(), true, true),
+            (b"xmlns:other", b"http://other.com", true, true),
+            (b"xmlns", b"example", true, true),
+            (b"xmlns:-", b"invalid", true, false),
+        ] {
+            let Some(attribute) = attr_iter.next() else {
+                return fail!("No more attributes found.");
+            };
+            verify_true!(attribute.is_ok())?;
+            expect_eq!(
+                attribute.unwrap(),
+                Attribute {
+                    key: Vec::<u8>::from(key),
+                    value: Vec::<u8>::from(value),
+                    local_name_valid: local_name_valid,
+                    prefix_valid: prefix_valid,
+                }
+            );
+        }
+        expect_that!(attr_iter.next(), pat!(None));
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_namespace_yield_xmlns_attributes() -> Result<()> {
+        let xml = "<some:test other:b='c' xmlns:some='http://some.org' xmlns:other='http://other.com' xmlns='example' xmlns:-='invalid'>inner</some:test>";
+        let mut reader = QuickReader::create_with_config(
+            xml,
+            ReaderConfig { yield_xmlns_attributes: true, ..Default::default() },
+        )
+        .unwrap();
+
+        // <some:test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let mut event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        verify_true!(event.namespace_prefix().is_some())?;
+        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
+        let qname = event.qname();
+        let attr_pairs: Vec<Result<Attribute, Vec<u8>>> = event.attrs().collect();
+        let resolved_tag = reader.resolve_tag(&qname);
+        verify_true!(resolved_tag.is_ok())?;
+        let resolved_tag = resolved_tag.unwrap();
+        expect_eq!(
+            resolved_tag,
+            ResolvedName {
+                namespace_uri: Vec::<u8>::from(b"http://some.org".as_slice()),
+                local_name: Vec::<u8>::from(b"test".as_slice()),
+            }
+        );
+
+        // Attributes
+        let mut attr_iter = attr_pairs.into_iter();
+        let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
+        verify_true!(attribute.is_ok())?;
+        let attribute = attribute.unwrap();
+        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
+        verify_true!(attribute.namespace_prefix().is_some())?;
+        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        verify_true!(resolved_attr.is_ok())?;
+        let resolved_attr = resolved_attr.unwrap();
+        expect_eq!(
+            resolved_attr,
+            ResolvedName {
+                namespace_uri: Vec::<u8>::from(b"http://other.com".as_slice()),
+                local_name: Vec::<u8>::from(b"b".as_slice()),
+            }
+        );
+        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        for (key, value, prefix_valid, local_name_valid) in [
+            (b"xmlns:some".as_slice(), b"http://some.org".as_slice(), true, true),
+            (b"xmlns:other", b"http://other.com", true, true),
+            (b"xmlns", b"example", true, true),
+            (b"xmlns:-", b"invalid", true, false),
+        ] {
+            let Some(attribute) = attr_iter.next() else {
+                return fail!("No more attributes found.");
+            };
+            verify_true!(attribute.is_ok())?;
+            expect_eq!(
+                attribute.unwrap(),
+                Attribute {
+                    key: Vec::<u8>::from(key),
+                    value: Vec::<u8>::from(value),
+                    local_name_valid: local_name_valid,
+                    prefix_valid: prefix_valid,
+                }
+            );
+        }
+        expect_that!(attr_iter.next(), pat!(None));
+
+        // inner
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::Text)?;
+
+        // </some:test>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type(), EventType::End)?;
+        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        verify_true!(event.namespace_prefix().is_some())?;
+        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
+        let qname = event.qname();
+        let resolved_tag = reader.resolve_tag(&qname);
+        verify_true!(resolved_tag.is_ok())?;
+        let resolved_tag = resolved_tag.unwrap();
+        expect_eq!(
+            resolved_tag,
+            ResolvedName {
+                namespace_uri: Vec::<u8>::from(b"http://some.org".as_slice()),
+                local_name: Vec::<u8>::from(b"test".as_slice()),
+            }
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range() -> Result<()> {
+        for (prefix, offset) in [("", 0), ("\u{FEFF}", 3)] {
+            let xml =
+                format!("{prefix}<outer><middle><inner>X</inner></middle><empty/><a>A</a></outer>");
+            let mut reader = QuickReader::create(&xml).unwrap();
+
+            // <outer>
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::Start);
+            expect_eq!(event.local_name().as_slice(), b"outer".as_slice());
+            let range = reader.subtree_range();
+            verify_true!(range.is_ok())?;
+            let range = range.unwrap();
+            verify_true!(range.is_some())?;
+            let range = range.unwrap();
+            expect_that!(
+                range,
+                matches_pattern!(Range {
+                    outer_begin: eq(offset),
+                    inner_begin: eq(7 + offset),
+                    inner_end: eq(56 + offset),
+                    outer_end: eq(64 + offset),
+                })
+            );
+            expect_eq!(
+                &xml[range.outer_begin..range.outer_end],
+                "<outer><middle><inner>X</inner></middle><empty/><a>A</a></outer>"
+            );
+            expect_eq!(
+                &xml[range.inner_begin..range.inner_end],
+                "<middle><inner>X</inner></middle><empty/><a>A</a>"
+            );
+
+            // <middle>
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::Start);
+            expect_eq!(event.local_name().as_slice(), b"middle".as_slice());
+            let range = reader.subtree_range();
+            verify_true!(range.is_ok())?;
+            let range = range.unwrap();
+            verify_true!(range.is_some())?;
+            let range = range.unwrap();
+            expect_that!(
+                range,
+                matches_pattern!(Range {
+                    outer_begin: eq(7 + offset),
+                    inner_begin: eq(15 + offset),
+                    inner_end: eq(31 + offset),
+                    outer_end: eq(40 + offset),
+                })
+            );
+            expect_eq!(
+                &xml[range.outer_begin..range.outer_end],
+                "<middle><inner>X</inner></middle>"
+            );
+            expect_eq!(&xml[range.inner_begin..range.inner_end], "<inner>X</inner>");
+
+            // <inner>
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::Start);
+            expect_eq!(event.local_name().as_slice(), b"inner".as_slice());
+            let range = reader.subtree_range();
+            verify_true!(range.is_ok())?;
+            let range = range.unwrap();
+            verify_true!(range.is_some())?;
+            let range = range.unwrap();
+            expect_that!(
+                range,
+                matches_pattern!(Range {
+                    outer_begin: eq(15 + offset),
+                    inner_begin: eq(22 + offset),
+                    inner_end: eq(23 + offset),
+                    outer_end: eq(31 + offset),
+                })
+            );
+            expect_eq!(&xml[range.outer_begin..range.outer_end], "<inner>X</inner>");
+            expect_eq!(&xml[range.inner_begin..range.inner_end], "X");
+
+            // X
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::Text);
+            expect_eq!(event.content().as_slice(), b"X".as_slice());
+
+            // </inner></middle>
+            let names: &[&[u8]] = &[b"inner", b"middle"];
+            for &name in names {
+                let event = reader.next_event();
+                verify_true!(event.is_ok())?;
+                let event = event.unwrap();
+                expect_eq!(event.event_type(), EventType::End);
+                expect_eq!(event.local_name().as_slice(), name);
+            }
+
+            // <empty/>
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::Empty);
+            expect_eq!(event.local_name().as_slice(), b"empty".as_slice());
+            let range = reader.subtree_range();
+            verify_true!(range.is_ok())?;
+            let range = range.unwrap();
+            verify_true!(range.is_some())?;
+            let range = range.unwrap();
+            expect_that!(
+                range,
+                matches_pattern!(Range {
+                    outer_begin: eq(40 + offset),
+                    inner_begin: 0,
+                    inner_end: 0,
+                    outer_end: eq(48 + offset),
+                })
+            );
+            expect_eq!(&xml[range.outer_begin..range.outer_end], "<empty/>");
+            expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+
+            // <a>
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::Start);
+            expect_eq!(event.local_name().as_slice(), b"a".as_slice());
+            let range = reader.subtree_range();
+            verify_true!(range.is_ok())?;
+            let range = range.unwrap();
+            verify_true!(range.is_some())?;
+            let range = range.unwrap();
+            expect_that!(
+                range,
+                matches_pattern!(Range {
+                    outer_begin: eq(48 + offset),
+                    inner_begin: eq(51 + offset),
+                    inner_end: eq(52 + offset),
+                    outer_end: eq(56 + offset),
+                })
+            );
+            expect_eq!(&xml[range.outer_begin..range.outer_end], "<a>A</a>");
+            expect_eq!(&xml[range.inner_begin..range.inner_end], "A");
+
+            // A
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::Text);
+            expect_eq!(event.content().as_slice(), b"A".as_slice());
+
+            // </a>
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let event = event.unwrap();
+            expect_eq!(event.event_type(), EventType::End);
+            expect_eq!(event.local_name().as_slice(), b"a".as_slice());
+        }
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_off() -> Result<()> {
+        let xml = "<outer><middle><inner>X</inner></middle><empty/></outer>";
+        let mut reader = QuickReader::create_with_config(
+            xml,
+            ReaderConfig { xml_substrings: false, ..Default::default() },
+        )
+        .unwrap();
+
+        // <outer>
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Start);
+        expect_eq!(event.local_name().as_slice(), b"outer".as_slice());
+        let range = reader.subtree_range();
+        verify_true!(range.is_ok())?;
+        expect_true!(range.unwrap().is_none());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_invalid() -> Result<()> {
+        let xml = "<a>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Start);
+        expect_eq!(event.local_name().as_slice(), b"a".as_slice());
+        let range = reader.subtree_range();
+        expect_false!(range.is_ok());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_with_utf8_bom_empty_tag() -> Result<()> {
+        let xml = "\u{FEFF}<a/>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event().unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        let range = reader.subtree_range().unwrap().unwrap();
+        expect_that!(
+            range,
+            matches_pattern!(Range { outer_begin: 3, inner_begin: 0, inner_end: 0, outer_end: 7 })
+        );
+        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a/>");
+        expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_with_utf8_bom_multibyte_utf8() -> Result<()> {
+        let xml = "\u{FEFF}<é attr='café'>Ω</é>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event().unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        let range = reader.subtree_range().unwrap().unwrap();
+        expect_that!(
+            range,
+            matches_pattern!(Range {
+                outer_begin: 3,
+                inner_begin: 20,
+                inner_end: 22,
+                outer_end: 27
+            })
+        );
+        expect_eq!(&xml[range.outer_begin..range.outer_end], "<é attr='café'>Ω</é>");
+        expect_eq!(&xml[range.inner_begin..range.inner_end], "Ω");
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_with_utf8_bom_leading_prolog() -> Result<()> {
+        let xml = "\u{FEFF}<?xml version='1.0'?><!-- c --> <a/>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Decl)?;
+        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Comment)?;
+        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Text)?;
+
+        let event = reader.next_event().unwrap();
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        let range = reader.subtree_range().unwrap().unwrap();
+        expect_that!(
+            range,
+            matches_pattern!(Range {
+                outer_begin: 35,
+                inner_begin: 0,
+                inner_end: 0,
+                outer_end: 39
+            })
+        );
+        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a/>");
+        expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_with_double_utf8_bom() -> Result<()> {
+        let xml = "\u{FEFF}\u{FEFF}<a>x</a>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let text = reader.next_event().unwrap();
+        verify_eq!(text.event_type(), EventType::Text)?;
+        expect_eq!(text.content().as_slice(), "\u{FEFF}".as_bytes());
+
+        let event = reader.next_event().unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        let range = reader.subtree_range().unwrap().unwrap();
+        expect_that!(
+            range,
+            matches_pattern!(Range {
+                outer_begin: 6,
+                inner_begin: 9,
+                inner_end: 10,
+                outer_end: 14
+            })
+        );
+        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a>x</a>");
+        expect_eq!(&xml[range.inner_begin..range.inner_end], "x");
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_with_utf8_bom_expand_empty_elements() -> Result<()> {
+        let xml = "\u{FEFF}<a/>";
+        let mut reader = QuickReader::create_with_config(
+            xml,
+            ReaderConfig { expand_empty_elements: true, ..Default::default() },
+        )
+        .unwrap();
+
+        let event = reader.next_event().unwrap();
+        verify_eq!(event.event_type(), EventType::Start)?;
+        let range = reader.subtree_range().unwrap().unwrap();
+        expect_that!(
+            range,
+            matches_pattern!(Range { outer_begin: 3, inner_begin: 0, inner_end: 0, outer_end: 7 })
+        );
+        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a/>");
+        expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+
+        verify_eq!(reader.next_event().unwrap().event_type(), EventType::End)?;
+        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Eof)?;
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_content() -> Result<()> {
+        let xml = "<?xml version = '1.0' ?><a><![CDATA[ CDATA section ]]>text\r\ntext\rthree<?processing instruction >:-<~ ?><!-- comment -->&myentity;</a>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Decl);
+        expect_eq!(event.content().as_slice(), b"xml version = '1.0' ".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Start);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::CData);
+        expect_eq!(event.content().as_slice(), b" CDATA section ".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Text);
+        expect_eq!(event.content().as_slice(), b"text\ntext\nthree".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::PI);
+        expect_eq!(event.content().as_slice(), b"processing instruction >:-<~ ".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Comment);
+        expect_eq!(event.content().as_slice(), b" comment ".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.content().as_slice(), b"myentity".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::End);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Eof);
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_expanded() -> Result<()> {
+        let xml = "<root>&amp;&unsupported;&#60;&#x3c;</root>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Start);
+        expect_eq!(event.expanded_entity.len(), 0);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.expanded_entity.as_slice(), b"&".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.expanded_entity.len(), 0);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.expanded_entity.as_slice(), b"<".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.expanded_entity.as_slice(), b"<".as_slice());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_get_encoding() {
+        let xml_with_utf8 =
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><item>Hello</item></data>";
+        expect_eq!(get_xml_encoding(xml_with_utf8), Some(b"UTF-8".into()));
+        let xml_with_iso = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><doc/>";
+        expect_eq!(get_xml_encoding(xml_with_iso), Some(b"ISO-8859-1".into()));
+        let xml_no_encoding = b"<?xml version=\"1.0\"?><root/>";
+        expect_eq!(get_xml_encoding(xml_no_encoding), None);
+        let xml_no_decl = b"<my_document><content>Some text</content></my_document>";
+        expect_eq!(get_xml_encoding(xml_no_decl), None);
+        let xml_invalid_decl_valid = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><root";
+        expect_eq!(get_xml_encoding(xml_invalid_decl_valid), Some(b"UTF-8".into()));
+        let xml_decl_invalid = b"<?xml version=\"1.0\" encoding=\"UTF-8\"";
+        expect_eq!(get_xml_encoding(xml_decl_invalid), None);
+        let xml_with_non_ascii_byte = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\xC0<root/>";
+        // Note: The string is not valid UTF-8, but the task is to extract the encoding, not to
+        // validate the string.
+        expect_eq!(get_xml_encoding(xml_with_non_ascii_byte), Some(b"UTF-8".into()));
+    }
+
+    #[gtest]
+    fn test_invalid_comment() -> Result<()> {
+        // The below comment is invalid, because it contains two hyphens. That's
+        // disallowed in XML: https://www.w3.org/TR/REC-xml/#sec-comments.
+        let xml = "<a><!----blahblah...--></a>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Start);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::Comment);
+        // However, quick-xml does not care and just tries its best to get the content.
+        expect_eq!(event.content().as_slice(), b"--blahblah...".as_slice());
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        let event = event.unwrap();
+        expect_eq!(event.event_type(), EventType::End);
+
+        let event = reader.next_event();
+        verify_true!(event.is_ok())?;
+        expect_eq!(event.unwrap().event_type(), EventType::Eof);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_long_empty_tag() -> Result<()> {
+        let long_name = "a".repeat(50001);
+        let xml = format!("<{}/>", long_name);
+        let mut reader = QuickReader::create(&xml).unwrap();
+        let event = reader.next_event();
+        expect_true!(event.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_long_start_tag() -> Result<()> {
+        let long_name = "a".repeat(50001);
+        let xml = format!("<{}>content", long_name);
+        let mut reader = QuickReader::create(&xml).unwrap();
+        let event = reader.next_event();
+        expect_true!(event.is_err());
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_long_end_tag() -> Result<()> {
+        let long_name = "a".repeat(50001);
+        let xml = format!("<{long_name}>content</{long_name}>");
+        let mut reader = QuickReader::create(&xml).unwrap();
+        let _ = reader.next_event(); // Start <...>
+        let _ = reader.next_event(); // Text
+        let event = reader.next_event(); // End </...>
+        expect_true!(event.is_err());
+        expect_eq!(reader.last_error_position(), 50010);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_illegal_char_ref_rejected() -> Result<()> {
+        for xml in [
+            "<a>&#0;</a>",
+            "<a>&#x0;</a>",
+            "<a>&#1;</a>",
+            "<a>&#x1F;</a>",
+            "<a>&#xFFFE;</a>",
+            "<a>&#xFFFF;</a>",
+        ] {
+            let mut reader = QuickReader::create(xml).unwrap();
+            verify_true!(reader.next_event().is_ok())?; // <a>
+            expect_true!(reader.next_event().is_err()); // illegal char ref
+        }
+
+        for xml in [
+            "<a href=\"https://good.example/&#0;@evil.example\"/>",
+            "<a xmlns=\"&#0;\"/>",
+            "<p:a xmlns:p=\"https://good.example/&#0;@evil.example\"/>",
+            "<a x=\"&#x0;\"/>",
+            "<a x=\"&#1;\"/>",
+            "<a x=\"&#x1F;\"/>",
+            "<a x=\"&#xD800;\"/>",
+            "<a x=\"&#xFFFE;\"/>",
+            "<a x=\"&#xFFFF;\"/>",
+            "<a x=\"&#;\"/>",
+            "<a x=\"&#x;\"/>",
+            "<a x=\"&;\"/>",
+            "<a x=\"<\"/>",
+            "<yvy r='\u{FEFF}<<'/>",
+        ] {
+            let mut reader = QuickReader::create(xml).unwrap();
+            let mut event = reader.next_event().unwrap();
+            let mut attrs = event.attrs();
+            let attr = attrs.next();
+            verify_true!(attr.is_some())?;
+            expect_true!(attr.unwrap().is_err());
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_raw_illegal_xml_chars_rejected() {
+        let configs = [
+            ReaderConfig::default(),
+            ReaderConfig {
+                ignore_namespaces: true,
+                expand_empty_elements: true,
+                ..Default::default()
+            },
+        ];
+        for xml in [
+            "<a\x00b/>",
+            "<a x=\"1\x002\"/>",
+            "<a x\x00y=\"1\"/>",
+            "<p:a xmlns:p=\"http://good.example/\x00@evil.example\"/>",
+            "<a>t\x00u</a>",
+            "<a>t\x01u</a>",
+            "<a><![CDATA[t\x00u]]></a>",
+            "<a><!--\x00--></a>",
+            "<!DOCTYPE a [\x00]><a/>",
+            "<?xml version=\"1.0\" \x00?><a/>",
+            "<a><?pi \x00?></a>",
+            "<a>\u{FFFE}</a>",
+            "<a>\u{FFFF}</a>",
+            "<a>&x\x00y;</a>",
+            "<a>&x\x01y;</a>",
+            "<a>&x\u{FFFE}y;</a>",
+            "<a>&x\u{FFFF}y;</a>",
+            "<a>&\u{FFFE};</a>",
+            "<a>&\u{FFFF};</a>",
+        ] {
+            expect_true!(QuickReader::create(xml).is_err());
+            for config in configs {
+                expect_true!(QuickReader::create_with_config(xml, config).is_err());
+            }
+        }
+    }
+
+    #[gtest]
+    fn test_is_all_xml_chars_matches_xmlparser() {
+        expect_true!(is_all_xml_chars(""));
+        let mut buf = String::with_capacity(24);
+        for ch in '\0'..=char::MAX {
+            let expected = ch.is_xml_char();
+            buf.clear();
+            buf.push(ch);
+            expect_eq!(is_all_xml_chars(&buf), expected, "standalone U+{:04X}", ch as u32);
+            buf.clear();
+            buf.push_str("ascii_");
+            buf.push(ch);
+            buf.push_str("_tail");
+            expect_eq!(is_all_xml_chars(&buf), expected, "surrounded U+{:04X}", ch as u32);
+        }
+        // Valid 2-, 3- (including 0xEF-lead), and 4-byte UTF-8 chars followed by illegal chars.
+        for valid_ch in ['\u{00E9}', '\u{20AC}', '\u{FEFF}', '\u{FFFD}', '\u{1F600}'] {
+            for illegal_ch in ['\x00', '\x0B', '\x1F', '\u{FFFE}', '\u{FFFF}'] {
+                buf.clear();
+                buf.push_str("ascii_");
+                buf.push(valid_ch);
+                buf.push(illegal_ch);
+                expect_false!(
+                    is_all_xml_chars(&buf),
+                    "valid U+{:04X} followed by illegal U+{:04X}",
+                    valid_ch as u32,
+                    illegal_ch as u32
+                );
+            }
+        }
+        // Check 32-byte chunk boundaries with valid/illegal 0xEF-lead 3-byte sequences.
+        for prefix_len in 29..=34 {
+            for ch in ['\x00', '\t', '\n', '\r', '\u{FEFF}', '\u{FFFD}', '\u{FFFE}', '\u{FFFF}'] {
+                buf.clear();
+                for _ in 0..prefix_len {
+                    buf.push('a');
+                }
+                buf.push(ch);
+                buf.push_str("_tail");
+                expect_eq!(
+                    is_all_xml_chars(&buf),
+                    ch.is_xml_char(),
+                    "chunk boundary prefix_len={} U+{:04X}",
+                    prefix_len,
+                    ch as u32
+                );
+            }
+        }
+    }
+}

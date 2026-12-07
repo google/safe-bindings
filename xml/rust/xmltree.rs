@@ -1111,3 +1111,748 @@ pub fn parse_fragment(
 
     Ok(doc.insert_parsed_node(XMLNode::Element(parsed_root), None))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_slot_reuse() -> Result<(), TreeError> {
+        let mut doc = XmlDocument::new();
+
+        let id1 = doc.alloc_node(Node { parent: None, data: NodeData::Text("node1".to_string()) });
+        let _id2 = doc.alloc_node(Node { parent: None, data: NodeData::Text("node2".to_string()) });
+
+        doc.delete_node(id1)?;
+
+        let id3 = doc.alloc_node(Node { parent: None, data: NodeData::Text("node3".to_string()) });
+
+        expect_eq!(id3.index, id1.index);
+        expect_eq!(id3.generation, id1.generation + 1);
+
+        let id4 = doc.alloc_node(Node { parent: None, data: NodeData::Text("node4".to_string()) });
+
+        expect_ne!(id4.index, id1.index);
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_attribute_methods() -> Result<(), TreeError> {
+        let mut doc = XmlDocument::new();
+        let id = doc.alloc_node(Node {
+            parent: None,
+            data: NodeData::Element {
+                name: "elem".to_string(),
+                prefix: None,
+                namespace: None,
+                namespaces: None,
+                attributes: vec![
+                    Attribute {
+                        key: "foo".to_string(),
+                        prefix: None,
+                        namespace_uri: None,
+                        value: "bar".to_string(),
+                    },
+                    Attribute {
+                        key: "lang".to_string(),
+                        prefix: Some("xml".to_string()),
+                        namespace_uri: Some("http://www.w3.org/XML/1998/namespace".to_string()),
+                        value: "en".to_string(),
+                    },
+                ],
+                children: Vec::new(),
+            },
+        });
+
+        expect_eq!(doc.get_attribute(id, "foo")?, "bar");
+        expect_eq!(
+            doc.get_attribute(id, "nonexistent"),
+            Err(TreeError::InvalidOperation("Attribute not found"))
+        );
+
+        expect_eq!(doc.find_attribute_by_name(id, "foo")?, Some("bar"));
+        expect_eq!(doc.find_attribute_by_name(id, "lang")?, Some("en"));
+        expect_eq!(doc.find_attribute_by_name(id, "nonexistent")?, None);
+
+        expect_eq!(
+            doc.find_attribute_by_name_and_namespace(
+                id,
+                "lang",
+                Some("http://www.w3.org/XML/1998/namespace")
+            )?,
+            Some("en")
+        );
+        expect_eq!(
+            doc.find_attribute_by_name_and_namespace(id, "lang", Some("http://other.ns"))?,
+            None
+        );
+        expect_eq!(doc.find_attribute_by_name_and_namespace(id, "foo", None)?, Some("bar"));
+        expect_eq!(
+            doc.find_attribute_by_name_and_namespace(id, "foo", Some("http://other.ns"))?,
+            None
+        );
+        expect_eq!(
+            doc.find_attribute_by_name_and_namespace(id, "foo", Some("")),
+            Err(TreeError::InvalidOperation("Attribute namespace URI cannot be empty"))
+        );
+
+        let text_id =
+            doc.alloc_node(Node { parent: None, data: NodeData::Text("text".to_string()) });
+        expect_eq!(doc.find_attribute_by_name(text_id, "foo"), Err(TreeError::InvalidNodeType));
+        expect_eq!(
+            doc.find_attribute_by_name_and_namespace(text_id, "foo", None),
+            Err(TreeError::InvalidNodeType)
+        );
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_set_attribute_with_ns() -> Result<(), TreeError> {
+        let mut doc = XmlDocument::new();
+        let id = doc.create_element("elem");
+
+        doc.set_attribute(id, "plain", "val1")?;
+        doc.set_attribute_with_ns(id, "attr", Some("p"), Some("http://ns"), "val2")?;
+
+        let attrs = doc.node_attributes(id)?;
+        expect_eq!(attrs.len(), 2);
+        expect_eq!(attrs[0].key, "plain");
+        expect_eq!(attrs[0].prefix, None);
+        expect_eq!(attrs[0].namespace_uri, None);
+        expect_eq!(attrs[0].value, "val1");
+
+        expect_eq!(attrs[1].key, "attr");
+        expect_eq!(attrs[1].prefix, Some("p".to_string()));
+        expect_eq!(attrs[1].namespace_uri, Some("http://ns".to_string()));
+        expect_eq!(attrs[1].value, "val2");
+
+        // Update existing attribute with ns and a different prefix
+        doc.set_attribute_with_ns(id, "attr", Some("new_p"), Some("http://ns"), "updated_val2")?;
+        let attrs = doc.node_attributes(id)?;
+        expect_eq!(attrs.len(), 2);
+        expect_eq!(attrs[1].prefix, Some("new_p".to_string()));
+        expect_eq!(attrs[1].value, "updated_val2");
+
+        // Setting only prefix or only namespace_uri should fail
+        expect_eq!(
+            doc.set_attribute_with_ns(id, "attr2", Some("p"), None, "val"),
+            Err(TreeError::InvalidOperation(
+                "Attribute prefix and namespace_uri must both be set or both be unset"
+            ))
+        );
+        expect_eq!(
+            doc.set_attribute_with_ns(id, "attr2", None, Some("http://ns"), "val"),
+            Err(TreeError::InvalidOperation(
+                "Attribute prefix and namespace_uri must both be set or both be unset"
+            ))
+        );
+        // Empty prefix or empty namespace_uri should fail
+        expect_eq!(
+            doc.set_attribute_with_ns(id, "attr3", Some(""), Some("http://ns"), "val"),
+            Err(TreeError::InvalidOperation("Attribute prefix cannot be empty"))
+        );
+        expect_eq!(
+            doc.set_attribute_with_ns(id, "attr3", Some("p"), Some(""), "val"),
+            Err(TreeError::InvalidOperation("Attribute namespace URI cannot be empty"))
+        );
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_delete_attribute() -> Result<(), TreeError> {
+        let xml = b"<elem xmlns:p=\"http://ns\" attr=\"plain_val\" p:attr=\"ns_val\" other=\"other_val\"/>";
+        let mut doc = parse(xml, DEFAULT_MAX_DEPTH).expect("Failed to parse XML");
+        let id = doc.root.expect("Root element should exist");
+
+        let attrs = doc.node_attributes(id)?;
+        expect_eq!(attrs.len(), 3);
+
+        // delete_attribute deletes all attributes matching key regardless of namespace
+        doc.delete_attribute(id, "attr")?;
+        let attrs = doc.node_attributes(id)?;
+        expect_eq!(attrs.len(), 1);
+        expect_eq!(attrs[0].key, "other");
+
+        // Deleting non-existent attribute succeeds
+        doc.delete_attribute(id, "nonexistent")?;
+
+        let text_id =
+            doc.alloc_node(Node { parent: None, data: NodeData::Text("text".to_string()) });
+        expect_eq!(doc.delete_attribute(text_id, "attr"), Err(TreeError::InvalidNodeType));
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_delete_attribute_by_name_and_namespace() -> Result<(), TreeError> {
+        let xml = b"<elem xmlns:p=\"http://ns\" attr=\"plain_val\" p:attr=\"ns_val\"/>";
+        let mut doc = parse(xml, DEFAULT_MAX_DEPTH).expect("Failed to parse XML");
+        let id = doc.root.expect("Root element should exist");
+
+        let attrs = doc.node_attributes(id)?;
+        expect_eq!(attrs.len(), 2);
+
+        // Deleting with namespace only deletes the namespaced attribute
+        doc.delete_attribute_by_name_and_namespace(id, "attr", Some("http://ns"))?;
+        let attrs = doc.node_attributes(id)?;
+        expect_eq!(attrs.len(), 1);
+        expect_eq!(attrs[0].key, "attr");
+        expect_eq!(attrs[0].namespace_uri, None);
+
+        // Deleting with None deletes the unprefixed attribute
+        doc.delete_attribute_by_name_and_namespace(id, "attr", None)?;
+        let attrs = doc.node_attributes(id)?;
+        expect_eq!(attrs.len(), 0);
+
+        // Empty namespace URI should fail
+        expect_eq!(
+            doc.delete_attribute_by_name_and_namespace(id, "attr", Some("")),
+            Err(TreeError::InvalidOperation("Attribute namespace URI cannot be empty"))
+        );
+
+        let text_id =
+            doc.alloc_node(Node { parent: None, data: NodeData::Text("text".to_string()) });
+        expect_eq!(
+            doc.delete_attribute_by_name_and_namespace(text_id, "attr", None),
+            Err(TreeError::InvalidNodeType)
+        );
+
+        Ok(())
+    }
+
+    fn make_nested_xml(depth: usize) -> Vec<u8> {
+        let mut xml = Vec::with_capacity(depth * 7);
+        for _ in 0..depth {
+            xml.extend_from_slice(b"<a>");
+        }
+        for _ in 0..depth {
+            xml.extend_from_slice(b"</a>");
+        }
+        xml
+    }
+
+    macro_rules! parameterized_parse_depth_tests {
+        ($($name:ident: ($xml:expr, $max_depth:expr, $expect_ok:expr),)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let xml = $xml;
+                    expect_eq!(parse(xml.as_ref(), $max_depth).is_ok(), $expect_ok);
+                }
+            )*
+        };
+    }
+
+    parameterized_parse_depth_tests! {
+        test_parse_custom_nesting_depth_below_limit:
+            (b"<a><b><c/></b></a>", 4, true),
+        test_parse_custom_nesting_depth_at_limit:
+            (b"<a><b><c/></b></a>", 3, true),
+        test_parse_custom_nesting_depth_above_limit:
+            (b"<a><b><c/></b></a>", 2, false),
+        test_parse_custom_nesting_depth_zero_limit:
+            (b"<a><b><c/></b></a>", 0, false),
+        test_parse_custom_nesting_depth_above_default_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH + 1),
+            DEFAULT_MAX_DEPTH + 1,
+            true
+        ),
+        test_parse_default_nesting_depth_below_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH - 1),
+            DEFAULT_MAX_DEPTH,
+            true
+        ),
+        test_parse_default_nesting_depth_at_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH),
+            DEFAULT_MAX_DEPTH,
+            true
+        ),
+        test_parse_default_nesting_depth_above_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH + 1),
+            DEFAULT_MAX_DEPTH,
+            false
+        ),
+    }
+
+    macro_rules! parameterized_parse_fragment_depth_tests {
+        ($($name:ident: ($xml:expr, $max_depth:expr, $expect_ok:expr),)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let mut doc = XmlDocument::new();
+                    let xml = $xml;
+                    expect_eq!(parse_fragment(&mut doc, xml.as_ref(), $max_depth).is_ok(), $expect_ok);
+                }
+            )*
+        };
+    }
+
+    parameterized_parse_fragment_depth_tests! {
+        test_parse_fragment_custom_nesting_depth_below_limit:
+            (b"<a><b><c/></b></a>", 4, true),
+        test_parse_fragment_custom_nesting_depth_at_limit:
+            (b"<a><b><c/></b></a>", 3, true),
+        test_parse_fragment_custom_nesting_depth_above_limit:
+            (b"<a><b><c/></b></a>", 2, false),
+        test_parse_fragment_custom_nesting_depth_zero_limit_element:
+            (b"<a/>", 0, false),
+        test_parse_fragment_custom_nesting_depth_zero_limit_text_only:
+            (b"text only", 0, true),
+        test_parse_fragment_custom_nesting_depth_siblings_at_limit:
+            (b"<a/><b><c/></b>", 2, true),
+        test_parse_fragment_custom_nesting_depth_siblings_above_limit:
+            (b"<a/><b><c/></b>", 1, false),
+        test_parse_fragment_custom_nesting_depth_above_default_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH + 1),
+            DEFAULT_MAX_DEPTH + 1,
+            true
+        ),
+        test_parse_fragment_default_nesting_depth_below_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH - 1),
+            DEFAULT_MAX_DEPTH,
+            true
+        ),
+        test_parse_fragment_default_nesting_depth_at_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH),
+            DEFAULT_MAX_DEPTH,
+            true
+        ),
+        test_parse_fragment_default_nesting_depth_above_limit: (
+            make_nested_xml(DEFAULT_MAX_DEPTH + 1),
+            DEFAULT_MAX_DEPTH,
+            false
+        ),
+    }
+
+    #[gtest]
+    fn test_parse_malformed_xml_within_depth_preserves_syntax_error() {
+        let err = parse(b"<root><unclosed></root>", DEFAULT_MAX_DEPTH)
+            .expect_err("Expected malformed XML to fail parsing");
+        expect_that!(err.message, contains_substring("Unexpected closing tag"));
+    }
+
+    #[gtest]
+    fn test_parse_exceeding_nesting_depth_returns_depth_error() {
+        let err = parse(b"<a><b><c/></b></a>", 2)
+            .expect_err("Expected XML exceeding max_depth to fail parsing");
+        expect_that!(err.message, contains_substring("XML exceeded maximum nesting depth of 2"));
+    }
+
+    #[gtest]
+    fn test_parse_fragment_malformed_xml_within_depth_preserves_syntax_error() {
+        let mut doc = XmlDocument::new();
+        let err = parse_fragment(&mut doc, b"<child><unclosed>", DEFAULT_MAX_DEPTH)
+            .expect_err("Expected malformed XML fragment to fail parsing");
+        expect_that!(err.message, contains_substring("Unexpected closing tag"));
+    }
+
+    #[gtest]
+    fn test_parse_fragment_exceeding_nesting_depth_returns_depth_error() {
+        let mut doc = XmlDocument::new();
+        let err = parse_fragment(&mut doc, b"<a><b><c/></b></a>", 2)
+            .expect_err("Expected XML fragment exceeding max_depth to fail parsing");
+        expect_that!(err.message, contains_substring("XML exceeded maximum nesting depth of 2"));
+    }
+
+    #[gtest]
+    fn test_parse_deep_prefix_followed_by_syntax_error_returns_depth_error() {
+        let mut xml = b"<a>".repeat(DEFAULT_MAX_DEPTH + 1);
+        xml.extend_from_slice(b"<<<garbage");
+        let err = parse(&xml, DEFAULT_MAX_DEPTH)
+            .expect_err("Expected deep malformed XML to fail nesting depth check");
+        expect_that!(err.message, contains_substring("XML exceeded maximum nesting depth of 256"));
+    }
+
+    #[gtest]
+    fn test_parse_fragment_wrapper_breakout_exceeding_depth_returns_syntax_error() {
+        let mut doc = XmlDocument::new();
+        let mut frag = b"</__dummy_root__><x>".to_vec();
+        frag.extend_from_slice(&make_nested_xml(DEFAULT_MAX_DEPTH + 1));
+        frag.extend_from_slice(b"</x><__dummy_root__>");
+        let err = parse_fragment(&mut doc, &frag, DEFAULT_MAX_DEPTH)
+            .expect_err("Expected fragment wrapper breakout exceeding max_depth to fail");
+        expect_that!(err.message, contains_substring("Unexpected token: <"));
+        expect_that!(err.message, not(contains_substring("exceeded maximum nesting depth")));
+    }
+
+    macro_rules! parameterized_multiple_roots_tests {
+        ($($name:ident: $xml:expr,)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let err = parse($xml, DEFAULT_MAX_DEPTH)
+                        .expect_err("Expected multi-root XML to fail parsing");
+                    expect_that!(err.message, contains_substring("Unexpected token: <"));
+                }
+            )*
+        };
+    }
+
+    parameterized_multiple_roots_tests! {
+        test_parse_rejects_multiple_roots_elements: b"<a>1</a><b>2</b>",
+        test_parse_rejects_multiple_roots_self_closing: b"<a/><b/>",
+        test_parse_rejects_multiple_roots_with_comment: b"<a>1</a><!-- c --><b>2</b>",
+    }
+
+    #[gtest]
+    fn test_parse_accepts_single_root_with_prolog_and_epilog_misc() -> Result<(), TreeError> {
+        let doc = parse(b"<!-- pre --><a>1</a><!-- post --><?pi d?>  ", DEFAULT_MAX_DEPTH)
+            .expect("Expected valid single-root XML with prolog and epilog to parse");
+        let root_id = doc.root.expect("Root element should exist");
+        expect_eq!(doc.node_name(root_id)?, "a");
+        expect_eq!(doc.node_text(root_id)?, "1");
+        Ok(())
+    }
+
+    macro_rules! parameterized_fragment_breakout_tests {
+        ($($name:ident: ($frag:expr, $expected_substr:expr),)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let mut doc = XmlDocument::new();
+                    let err = parse_fragment(&mut doc, $frag, DEFAULT_MAX_DEPTH)
+                        .expect_err("Expected fragment wrapper breakout to fail parsing");
+                    expect_that!(err.message, contains_substring($expected_substr));
+                }
+            )*
+        };
+    }
+
+    parameterized_fragment_breakout_tests! {
+        test_parse_fragment_rejects_breakout_trailing_element: (
+            b"<p>ok</p></__dummy_root__><evil/><__dummy_root__>",
+            "Unexpected token: <"
+        ),
+        test_parse_fragment_rejects_breakout_reopen_wrapper: (
+            b"</__dummy_root__><__dummy_root__>",
+            "Unexpected token: <"
+        ),
+        test_parse_fragment_rejects_breakout_comment_then_reopen: (
+            b"<p>ok</p></__dummy_root__><!-- evil --><__dummy_root__>",
+            "Unexpected token: <"
+        ),
+        test_parse_fragment_rejects_breakout_early_close_only: (
+            b"<p>ok</p></__dummy_root__>",
+            "Unexpected token: </"
+        ),
+        test_parse_fragment_rejects_breakout_unclosed_comment: (
+            b"<p>ok</p></__dummy_root__><!--",
+            "Unexpected end of stream"
+        ),
+    }
+
+    #[gtest]
+    fn test_parse_fragment_accepts_valid_siblings_misc_and_nested_dummy_root(
+    ) -> Result<(), TreeError> {
+        let mut doc = XmlDocument::new();
+
+        let siblings_root = parse_fragment(&mut doc, b"<p>one</p><p>two</p>", DEFAULT_MAX_DEPTH)
+            .expect("Expected multi-sibling fragment to parse");
+        let sibling_children = doc.node_children(siblings_root)?;
+        expect_eq!(sibling_children.len(), 2);
+        expect_eq!(doc.node_name(sibling_children[0])?, "p");
+        expect_eq!(doc.node_text(sibling_children[0])?, "one");
+        expect_eq!(doc.node_name(sibling_children[1])?, "p");
+        expect_eq!(doc.node_text(sibling_children[1])?, "two");
+
+        let empty_root = parse_fragment(&mut doc, b"", DEFAULT_MAX_DEPTH)
+            .expect("Expected empty fragment to parse");
+        expect_eq!(doc.node_children(empty_root)?.len(), 0);
+
+        let text_root = parse_fragment(&mut doc, b"plain text", DEFAULT_MAX_DEPTH)
+            .expect("Expected text-only fragment to parse");
+        expect_eq!(doc.node_text(text_root)?, "plain text");
+
+        let comment_root = parse_fragment(&mut doc, b"<!-- comment -->", DEFAULT_MAX_DEPTH)
+            .expect("Expected comment-only fragment to parse");
+        let comment_children = doc.node_children(comment_root)?;
+        expect_eq!(comment_children.len(), 1);
+        expect_eq!(doc.node_type(comment_children[0])?, NodeType::Comment);
+
+        let nested_dummy_root =
+            parse_fragment(&mut doc, b"<__dummy_root__>nested</__dummy_root__>", DEFAULT_MAX_DEPTH)
+                .expect("Expected legitimately nested <__dummy_root__> fragment to parse");
+        let nested_children = doc.node_children(nested_dummy_root)?;
+        expect_eq!(nested_children.len(), 1);
+        expect_eq!(doc.node_name(nested_children[0])?, "__dummy_root__");
+        expect_eq!(doc.node_text(nested_children[0])?, "nested");
+
+        Ok(())
+    }
+
+    macro_rules! parameterized_invalid_qname_tests {
+        ($($name:ident: ($xml:expr, $expected_qname:expr),)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let expected_msg = format!("Qualified name is invalid: {}", $expected_qname);
+                    let err = parse($xml, DEFAULT_MAX_DEPTH)
+                        .expect_err("Expected invalid QName to fail parse");
+                    expect_that!(err.message, contains_substring(expected_msg.as_str()));
+
+                    let mut doc = XmlDocument::new();
+                    let frag_err = parse_fragment(&mut doc, $xml, DEFAULT_MAX_DEPTH)
+                        .expect_err("Expected invalid QName to fail parse_fragment");
+                    expect_that!(frag_err.message, contains_substring(expected_msg.as_str()));
+                }
+            )*
+        };
+    }
+
+    parameterized_invalid_qname_tests! {
+        test_invalid_qname_element_local_starts_with_digit: (
+            b"<w:root xmlns:w=\"http://ns\"><w:8right w:w=\"45\"/></w:root>",
+            "w:8right"
+        ),
+        test_invalid_qname_element_local_starts_with_hyphen: (
+            b"<w:root xmlns:w=\"http://ns\"><w:-elem/></w:root>",
+            "w:-elem"
+        ),
+        test_invalid_qname_element_local_starts_with_dot: (
+            b"<w:root xmlns:w=\"http://ns\"><w:.elem/></w:root>",
+            "w:.elem"
+        ),
+        test_invalid_qname_attribute_local_starts_with_digit: (
+            b"<!--J--><a i=\"\" xml:9ii=\"\"/>",
+            "xml:9ii"
+        ),
+        test_invalid_qname_attribute_local_starts_with_hyphen: (
+            b"<a xmlns:w=\"http://ns\" w:-attr=\"val\"/>",
+            "w:-attr"
+        ),
+        test_invalid_qname_xmlns_prefix_starts_with_digit: (
+            b"<a xmlns:1=\"http://ns\"/>",
+            "xmlns:1"
+        ),
+    }
+
+    #[gtest]
+    fn test_validate_qname_valid() {
+        expect_eq!(validate_qname(None, "elem"), Ok(()));
+        expect_eq!(validate_qname(None, "_elem-1.0"), Ok(()));
+        expect_eq!(validate_qname(Some("ns"), "elem"), Ok(()));
+        expect_eq!(validate_qname(Some("_ns-1.0"), "attr_2"), Ok(()));
+    }
+
+    macro_rules! parameterized_validate_qname_invalid_tests {
+        ($($name:ident: ($prefix:expr, $local_name:expr, $expected_qname:expr),)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    expect_eq!(
+                        validate_qname($prefix, $local_name),
+                        Err(ParseError {
+                            message: format!("Qualified name is invalid: {}", $expected_qname),
+                        })
+                    );
+                }
+            )*
+        };
+    }
+
+    parameterized_validate_qname_invalid_tests! {
+        test_validate_qname_unprefixed_empty: (None, "", ""),
+        test_validate_qname_unprefixed_embedded_colon: (None, "a:b", "a:b"),
+        test_validate_qname_unprefixed_starts_with_digit: (None, "1elem", "1elem"),
+        test_validate_qname_unprefixed_starts_with_hyphen: (None, "-elem", "-elem"),
+        test_validate_qname_prefix_empty: (Some(""), "elem", ":elem"),
+        test_validate_qname_prefix_starts_with_digit: (Some("1ns"), "elem", "1ns:elem"),
+        test_validate_qname_prefix_starts_with_hyphen: (Some("-ns"), "elem", "-ns:elem"),
+        test_validate_qname_prefix_embedded_colon: (Some("ns1:ns2"), "elem", "ns1:ns2:elem"),
+        test_validate_qname_prefixed_local_empty: (Some("ns"), "", "ns:"),
+        test_validate_qname_prefixed_local_embedded_colon: (Some("ns"), "a:b", "ns:a:b"),
+        test_validate_qname_prefixed_local_starts_with_digit: (Some("ns"), "8right", "ns:8right"),
+    }
+
+    fn encode_utf16le_with_bom(xml: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn encode_utf16be_with_bom(xml: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn make_sequential_text_blowup_xml() -> Vec<u8> {
+        let payload = "A".repeat(10_000);
+        let refs = "&a;".repeat(20_000);
+        format!("<!DOCTYPE r [<!ENTITY a \"{payload}\">]><r>{refs}</r>").into_bytes()
+    }
+
+    fn make_sequential_attribute_blowup_xml() -> Vec<u8> {
+        let payload = "A".repeat(10_000);
+        let refs = "&a;".repeat(10_000);
+        format!("<!DOCTYPE r [<!ENTITY a \"{payload}\">]><r attr=\"{refs}\"/>").into_bytes()
+    }
+
+    fn make_parameter_entity_exponential_xml() -> Vec<u8> {
+        let mut dtd = String::from("<!DOCTYPE r [<!ENTITY % p0 \"AAAAAAAAAA\">");
+        for i in 1..=25 {
+            let prev = i - 1;
+            dtd.push_str(&format!("<!ENTITY % p{i} \"%p{prev};%p{prev};\">"));
+        }
+        dtd.push_str("]><r/>");
+        dtd.into_bytes()
+    }
+
+    fn make_parameter_entity_sequential_dtd_xml() -> Vec<u8> {
+        let payload = " ".repeat(10_000);
+        let refs = "%p;".repeat(10_000);
+        format!("<!DOCTYPE r [<!ENTITY % p \"{payload}\">{refs}]><r/>").into_bytes()
+    }
+
+    macro_rules! parameterized_rejected_entity_declaration_tests {
+        ($($name:ident: $xml:expr,)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let xml = $xml;
+                    let err = parse(xml.as_ref(), DEFAULT_MAX_DEPTH)
+                        .expect_err("Expected XML with <!ENTITY> declaration to be rejected");
+                    expect_eq!(err.message, "XML entity declarations are not allowed");
+                }
+            )*
+        };
+    }
+
+    parameterized_rejected_entity_declaration_tests! {
+        test_rejects_simple_internal_entity_referenced:
+            b"<!DOCTYPE r [<!ENTITY e \"hello\">]><r>&e;</r>",
+        test_rejects_simple_internal_entity_unreferenced:
+            b"<!DOCTYPE r [<!ENTITY e \"hello\">]><r>ok</r>",
+        test_rejects_external_system_entity:
+            b"<!DOCTYPE r [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><r>&e;</r>",
+        test_rejects_external_public_entity:
+            b"<!DOCTYPE r [<!ENTITY e PUBLIC \"-//id//\" \"http://example.com\">]><r/>",
+        test_rejects_parameter_entity_definition:
+            b"<!DOCTYPE r [<!ENTITY % pe \"x\">]><r/>",
+        test_rejects_sequential_text_blowup: make_sequential_text_blowup_xml(),
+        test_rejects_sequential_attribute_blowup: make_sequential_attribute_blowup_xml(),
+        test_rejects_parameter_entity_exponential_expansion:
+            make_parameter_entity_exponential_xml(),
+        test_rejects_parameter_entity_sequential_dtd_expansion:
+            make_parameter_entity_sequential_dtd_xml(),
+        test_rejects_utf8_bom_entity:
+            b"\xEF\xBB\xBF<!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>",
+        test_rejects_utf16le_bom_entity:
+            encode_utf16le_with_bom("<!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>"),
+        test_rejects_utf16be_bom_entity:
+            encode_utf16be_with_bom("<!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>"),
+        test_rejects_utf16le_bom_with_surrogate_comment_before_entity:
+            encode_utf16le_with_bom("<!-- \u{1F600} --><!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>"),
+        test_rejects_latin1_with_non_utf8_prolog_comment_entity:
+            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><!-- caf\xE9 --><!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>",
+        test_rejects_doctype_without_space_after_keyword:
+            b"<!DOCTYPEroot [<!ENTITY e \"x\">]><root>&e;</root>",
+        test_rejects_doctype_repeated_internal_subsets:
+            b"<!DOCTYPE r [][<!ENTITY e \"x\">]><r>&e;</r>",
+        test_rejects_doctype_system_literal_containing_bracket_before_subset:
+            b"<!DOCTYPE r SYSTEM \"a[b\" [<!ENTITY e \"x\">]><r>&e;</r>",
+        test_rejects_doctype_public_and_system_literals_before_subset:
+            b"<!DOCTYPE r PUBLIC \"a[b\" 'c[d' [<!ENTITY e \"x\">]><r>&e;</r>",
+        test_rejects_doctype_attlist_quoted_gt_before_entity:
+            b"<!DOCTYPE r [<!ATTLIST r a CDATA \">\"> <!ENTITY e \"x\">]><r>&e;</r>",
+        test_rejects_doctype_tab_after_entity_keyword:
+            b"<!DOCTYPE r [<!ENTITY\te \"x\">]><r>&e;</r>",
+        test_rejects_doctype_pi_containing_gt_before_entity:
+            b"<!DOCTYPE r [ <?pi > ??> <!ENTITY e \"x\"> ]><r>&e;</r>",
+        test_rejects_prolog_pi_with_double_question_before_doctype:
+            b"<?pi ??><!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>",
+    }
+
+    macro_rules! parameterized_rejected_bare_quote_in_doctype_tests {
+        ($($name:ident: $xml:expr,)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let err = parse($xml, DEFAULT_MAX_DEPTH)
+                        .expect_err("Expected bare quote in DOCTYPE internal subset to be rejected");
+                    expect_eq!(err.message, "Unexpected quote in DOCTYPE internal subset");
+                }
+            )*
+        };
+    }
+
+    parameterized_rejected_bare_quote_in_doctype_tests! {
+        test_rejects_doctype_string_containing_bracket_before_entity:
+            b"<!DOCTYPE r [\"a]b\" <!ENTITY e \"x\">]><r>&e;</r>",
+        test_rejects_doctype_string_with_comment_masking_quote_before_entity:
+            b"<!DOCTYPE r [ \"<!-- \" -->\" <!ENTITY e \"x\"> ]><r>&e;</r>",
+        test_rejects_doctype_string_with_cdata_masking_quote_before_entity:
+            b"<!DOCTYPE r [ \"<![CDATA[\" \"]]>\" <!ENTITY e \"x\"> ]><r>&e;</r>",
+        test_rejects_doctype_string_with_markup_decl_quote_before_entity:
+            b"<!DOCTYPE r [ \"<!A '\"' >\" <!ENTITY e \"x\"> ]><r>&e;</r>",
+        test_rejects_doctype_string_with_gt_then_doctype_restore_before_entity:
+            b"<!DOCTYPE r [ \">\" \"<!DOCTYPE\" <!ENTITY e \"x\"> ]><r>&e;</r>",
+    }
+
+    #[gtest]
+    fn test_parse_fragment_rejects_custom_entities_and_doctype_breakout() {
+        let mut doc = XmlDocument::new();
+        expect_true!(parse_fragment(&mut doc, b"<x>&custom;</x>", DEFAULT_MAX_DEPTH).is_err());
+        expect_true!(parse_fragment(
+            &mut doc,
+            b"<!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r>",
+            DEFAULT_MAX_DEPTH,
+        )
+        .is_err());
+        expect_true!(parse_fragment(
+            &mut doc,
+            b"</__dummy_root__><!DOCTYPE r [<!ENTITY e \"x\">]><r>&e;</r><__dummy_root__>",
+            DEFAULT_MAX_DEPTH,
+        )
+        .is_err());
+    }
+
+    #[gtest]
+    fn test_accepts_predefined_entities_char_refs_and_entity_free_doctypes() -> Result<(), TreeError>
+    {
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <!-- <!ENTITY fake \"x\"> -->\
+            <?pi <!ENTITY fake \"x\"> ?>\
+            <!DOCTYPE root SYSTEM \"http://example.com/a[ENTITY]\" [\
+                <!-- <!ENTITY commented \"x\"> -->\
+                <?pi <!ENTITY pi_entity \"x\"> ?>\
+                <!ELEMENT root (#PCDATA)>\
+                <!ATTLIST root a CDATA \"<!ENTITY fake 'x'>]\">\
+                <!NOTATION n SYSTEM \"http://example.com/n\">\
+            ]>\
+            <root a=\"&lt;&gt;&amp;&apos;&quot;&#65;&#x42;\">&lt;&gt;&amp;&apos;&quot;&#65;&#x42;<![CDATA[<!ENTITY cdata \"x\">]]></root>";
+        let doc = parse(xml, DEFAULT_MAX_DEPTH)
+            .expect("Expected entity-free DOCTYPE and predefined entities to parse");
+        let root_id = doc.root.expect("Root element should exist");
+        expect_eq!(doc.get_attribute(root_id, "a")?, "<>&'\"AB");
+        expect_eq!(doc.node_text(root_id)?, "<>&'\"AB<!ENTITY cdata \"x\">");
+
+        let mut frag_doc = XmlDocument::new();
+        let frag_root = parse_fragment(
+            &mut frag_doc,
+            b"<x>&lt;&gt;&amp;&apos;&quot;&#65;&#x42;</x>",
+            DEFAULT_MAX_DEPTH,
+        )
+        .expect("Expected predefined entities in fragment to parse");
+        expect_eq!(frag_doc.node_text(frag_root)?, "<>&'\"AB");
+
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_accepts_simple_entity_free_doctype() -> Result<(), TreeError> {
+        let doc = parse(b"<!DOCTYPE html><html/>", DEFAULT_MAX_DEPTH)
+            .expect("Expected simple entity-free DOCTYPE to parse");
+        let root_id = doc.root.expect("Root element should exist");
+        expect_eq!(doc.node_name(root_id)?, "html");
+        Ok(())
+    }
+}

@@ -45,7 +45,7 @@ pub fn check_nesting_depth(
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use googletest::prelude::*;
 
     const MISC_NODES_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>

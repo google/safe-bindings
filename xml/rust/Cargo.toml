@@ -17,3 +17,6 @@ xmlparser = "0.13"
 # upstream xmltree that carries https://github.com/eminence/xmltree-rs/pull/38
 # (attributes keyed by their qualified name).
 xmltree = { package = "xmltree-ns", version = "0.13", features = ["attribute-order"] }
+
+[dev-dependencies]
+googletest = "0.14"

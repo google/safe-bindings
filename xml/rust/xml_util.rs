@@ -15,7 +15,7 @@ pub fn is_valid_ncname(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use googletest::prelude::*;
 
     #[gtest]
