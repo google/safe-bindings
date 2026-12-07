@@ -24,6 +24,24 @@ use std::sync::Arc;
 // this is not acceptable in production code for some projects, so we return a sensible default
 // value and log an error instead.
 
+/// Escapes all regular expression meta characters in `text`.
+///
+/// The returned bytes may be safely used as a literal in a regular expression
+/// (matching `regex::escape` for valid UTF-8 inputs while preserving non-UTF-8
+/// bytes for byte-mode regexes). Note that whitespace is not escaped, so the
+/// returned pattern may not match literally when verbose mode (`(?x)`) is
+/// enabled.
+pub fn escape(text: &[u8]) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(text.len());
+    for &b in text {
+        if regex_syntax::is_meta_character(b as char) {
+            quoted.push(b'\\');
+        }
+        quoted.push(b);
+    }
+    quoted
+}
+
 /// An opaque representation of a match found in a haystack. 'h is the lifetime of the haystack.
 #[derive(Clone, Default, Debug)]
 pub struct Match<'h> {
@@ -1301,5 +1319,19 @@ mod tests {
 
         let moved = Regex::default();
         expect_that!(moved.captures_at_start(b"foo:42"), none());
+    }
+
+    #[gtest]
+    fn test_escape() {
+        // Matches regex_syntax::escape on all ASCII characters.
+        let all_ascii: String = (0u8..=127u8).map(char::from).collect();
+        expect_that!(escape(all_ascii.as_bytes()), eq(regex_syntax::escape(&all_ascii).as_bytes()));
+
+        // Preserves UTF-8 and does not escape `<` or `>`.
+        expect_that!(escape("<b> café.com".as_bytes()), eq(b"<b> caf\xc3\xa9\\.com"));
+        expect_that!(escape(b""), eq(b""));
+
+        // Preserves raw non-UTF-8 bytes while escaping ASCII metacharacters.
+        expect_that!(escape(b"\xff.+"), eq(b"\xff\\.\\+"));
     }
 }

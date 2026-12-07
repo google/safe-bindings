@@ -125,25 +125,45 @@ fn rewrite_ast_for_re2_compat(ast: &mut Ast, unicode: &mut bool) {
         Ast::ClassBracketed(bracketed) => {
             rewrite_class_set(&mut bracketed.kind, *unicode);
         }
-        // RE2 word boundaries are also not unicode-aware.
-        Ast::Assertion(assertion)
-            if (assertion.kind == AssertionKind::WordBoundary
-                || assertion.kind == AssertionKind::NotWordBoundary) =>
-        {
-            let span = assertion.span;
-            let old_ast = std::mem::replace(ast, Ast::empty(span));
-            *ast = Ast::Group(Box::new(Group {
-                span,
-                kind: GroupKind::NonCapturing(Flags {
+        Ast::Assertion(assertion) => match assertion.kind {
+            // RE2 word boundaries are not unicode-aware.
+            AssertionKind::WordBoundary | AssertionKind::NotWordBoundary => {
+                let span = assertion.span;
+                let old_ast = std::mem::replace(ast, Ast::empty(span));
+                *ast = Ast::Group(Box::new(Group {
                     span,
-                    items: vec![
-                        FlagsItem { span, kind: FlagsItemKind::Negation },
-                        FlagsItem { span, kind: FlagsItemKind::Flag(Flag::Unicode) },
-                    ],
-                }),
-                ast: Box::new(old_ast),
-            }));
-        }
+                    kind: GroupKind::NonCapturing(Flags {
+                        span,
+                        items: vec![
+                            FlagsItem { span, kind: FlagsItemKind::Negation },
+                            FlagsItem { span, kind: FlagsItemKind::Flag(Flag::Unicode) },
+                        ],
+                    }),
+                    ast: Box::new(old_ast),
+                }));
+            }
+            // In RE2, `\<` and `\>` are literal `<` and `>` characters, whereas
+            // Rust regex treats them as word-start and word-end boundaries.
+            // Note: `\<` and `\>` inside character classes (e.g. `[\<]`) are
+            // rejected by `regex-syntax` during parsing before an AST is built.
+            AssertionKind::WordBoundaryStartAngle => {
+                let span = assertion.span;
+                *ast = Ast::Literal(Box::new(Literal {
+                    span,
+                    kind: LiteralKind::Verbatim,
+                    c: '<',
+                }));
+            }
+            AssertionKind::WordBoundaryEndAngle => {
+                let span = assertion.span;
+                *ast = Ast::Literal(Box::new(Literal {
+                    span,
+                    kind: LiteralKind::Verbatim,
+                    c: '>',
+                }));
+            }
+            _ => {}
+        },
         // In RE2 compatibility mode, we rewrite dot (`.`) into
         // `(?:.|(?-u:[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}))`.
         //
@@ -394,6 +414,17 @@ mod tests {
         expect_eq!(rewrite("\\b"), Vec::<u8>::from("(?-u:\\b)"));
         expect_eq!(rewrite("\\B"), Vec::<u8>::from("(?-u:\\B)"));
         expect_eq!(rewrite("\\bfoo\\B"), Vec::<u8>::from("(?-u:\\b)foo(?-u:\\B)"));
+    }
+
+    #[gtest]
+    fn test_rewrite_angle_bracket_escapes() {
+        expect_eq!(rewrite("\\<"), Vec::<u8>::from("<"));
+        expect_eq!(rewrite("\\>"), Vec::<u8>::from(">"));
+        expect_eq!(rewrite("a\\<b"), Vec::<u8>::from("a<b"));
+        expect_eq!(rewrite("\\<foo\\>"), Vec::<u8>::from("<foo>"));
+        expect_eq!(rewrite("\\<+"), Vec::<u8>::from("<+"));
+        expect_eq!(rewrite("(?:\\<|\\>)"), Vec::<u8>::from("(?:<|>)"));
+        expect_eq!(rewrite_bytes("\\<foo\\>"), Vec::<u8>::from("<foo>"));
     }
 
     #[gtest]
