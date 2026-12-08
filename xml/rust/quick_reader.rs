@@ -33,19 +33,19 @@ pub struct XmlError {
 }
 
 impl XmlError {
-    pub fn new(message: impl Into<Vec<u8>>, code: XmlErrorCode) -> Self {
+    fn new(message: impl Into<Vec<u8>>, code: XmlErrorCode) -> Self {
         Self { message: message.into(), code }
     }
 
-    pub fn invalid_argument(message: impl Into<Vec<u8>>) -> Self {
+    fn invalid_argument(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, XmlErrorCode::InvalidArgument)
     }
 
-    pub fn failed_precondition(message: impl Into<Vec<u8>>) -> Self {
+    fn failed_precondition(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, XmlErrorCode::FailedPrecondition)
     }
 
-    pub fn internal(message: impl Into<Vec<u8>>) -> Self {
+    fn internal(message: impl Into<Vec<u8>>) -> Self {
         Self::new(message, XmlErrorCode::Internal)
     }
 }
@@ -74,7 +74,7 @@ fn check_name_len(input: &str) -> Result<(), String> {
 ///
 /// Always returns a freshly owned `Vec<u8>` so C++ callers have uniform per-event buffer ownership
 /// regardless of whether the input contained `\r`.
-fn normalize_line_endings(mut input: &[u8]) -> Vec<u8> {
+pub fn normalize_line_endings(mut input: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len());
     while let Some(cr) = input.iter().position(|&b| b == b'\r') {
         output.extend_from_slice(&input[..cr]);
@@ -86,20 +86,61 @@ fn normalize_line_endings(mut input: &[u8]) -> Vec<u8> {
     output
 }
 
-/// Matches the whitespace normalization for attribute values done by libxml2.
+/// If `sub` lies within `source`'s backing allocation, returns the corresponding `&'a str`
+/// subslice of `source`. Uses checked integer offset arithmetic and safe `str::get(offset..end)`
+/// (zero `unsafe`) so any out-of-range or non-UTF-8-boundary pointer fails closed with `None`.
+#[inline]
+fn subslice_str<'a>(source: &'a str, sub: &str) -> Option<&'a str> {
+    if sub.is_empty() {
+        return Some("");
+    }
+    let offset = (sub.as_ptr() as usize).checked_sub(source.as_ptr() as usize)?;
+    let end = offset.checked_add(sub.len())?;
+    source.get(offset..end)
+}
+
+#[inline]
+fn slice_from_source<'a>(source: &'a str, sub: &str) -> Result<&'a str, XmlError> {
+    subslice_str(source, sub)
+        .ok_or_else(|| XmlError::internal("Event payload does not borrow from source."))
+}
+
+/// Returns the `&'a str` slice in `source` for an `Event::End` tag name.
+///
+/// Empty end-tag names (`</>`) and expanded empty `< />` tags need no pointer-range lookup and
+/// return `""` directly. Non-empty closing tags (`</foo>`) already point into `source`; when
+/// `expand_empty_elements` is enabled, `quick-xml` synthesizes the closing `Event::End` from an
+/// owned `String` copy of the immediately preceding self-closing tag's name, so we reuse that
+/// preceding tag's `&'a str` slice after verifying exact token equality.
+#[inline]
+fn slice_end_tag_name<'a>(
+    source: &'a str,
+    last_start_qname: Option<&'a str>,
+    name_str: &str,
+) -> Result<&'a str, XmlError> {
+    if name_str.is_empty() {
+        return Ok("");
+    }
+    if let Some(sub) = subslice_str(source, name_str) {
+        return Ok(sub);
+    }
+    last_start_qname
+        .filter(|&qname| qname == name_str)
+        .ok_or_else(|| XmlError::internal("Expanded empty end-tag span mismatch."))
+}
+
+/// Appends `input` to `out` with libxml2-compatible attribute whitespace normalization.
 ///
 /// Turns CRLF into a single space and every other ASCII whitespace byte into a space in a single
 /// pass without collapsing runs of spaces.
-fn normalize_whitespace(mut input: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(input.len());
+fn append_normalized_whitespace(out: &mut Vec<u8>, mut input: &[u8]) {
     while let Some(ws) = input.iter().position(|b| b.is_ascii_whitespace() && *b != b' ') {
-        output.extend_from_slice(&input[..ws]);
-        output.push(b' ');
+        out.extend_from_slice(&input[..ws]);
+        out.push(b' ');
         let rest = &input[ws + 1..];
         input = if input[ws] == b'\r' { rest.strip_prefix(b"\n").unwrap_or(rest) } else { rest };
     }
-    output.extend_from_slice(input);
-    output
+    out.extend_from_slice(input);
 }
 
 /// Fast byte-level check matching `source.chars().all(|c| c.is_xml_char())`.
@@ -140,19 +181,53 @@ fn is_all_xml_chars(source: &str) -> bool {
     true
 }
 
-/// Computes (local name is valid, prefix is valid) for a given `QName`.
-fn compute_validity(name: &QName) -> (bool, bool) {
-    (
-        is_valid_ncname(name.local_name().into_inner()),
-        // A None prefix is considered valid.
-        name.prefix().is_none_or(|pref| is_valid_ncname(pref.into_inner())),
-    )
+/// Single-pass decomposition and XML `NCName` validation of a qualified name.
+#[derive(Clone, Copy, Debug)]
+struct DecomposedQName<'a> {
+    local_name: &'a [u8],
+    prefix: &'a [u8],
+    has_prefix: bool,
+    local_name_valid: bool,
+    prefix_valid: bool,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[inline]
+fn decompose_and_validate<'a>(name: QName<'a>) -> DecomposedQName<'a> {
+    let (local, prefix) = name.decompose();
+    let local_str = local.into_inner();
+    let local_name_valid = is_valid_ncname(local_str);
+    match prefix {
+        Some(pref) => {
+            let pref_str = pref.into_inner();
+            DecomposedQName {
+                local_name: local_str.as_bytes(),
+                prefix: pref_str.as_bytes(),
+                has_prefix: true,
+                local_name_valid,
+                prefix_valid: is_valid_ncname(pref_str),
+            }
+        }
+        // An absent prefix is valid, whereas an empty prefix (`:foo`) has `has_prefix = true`
+        // and `is_valid_ncname("") == false`.
+        None => DecomposedQName {
+            local_name: local_str.as_bytes(),
+            prefix: b"",
+            has_prefix: false,
+            local_name_valid,
+            prefix_valid: true,
+        },
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Attribute {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
+    // Packs `[key | normalized_value]` into a single owned buffer so `key()`, `local_name()`,
+    // `prefix()`, and `value()` borrow directly from `*self` with stable heap addresses across
+    // moves and without re-parsing UTF-8 across FFI.
+    buf: Vec<u8>,
+    key_len: usize,
+    prefix_len: usize,
+    has_prefix: bool,
     // Captures whether the namespace and local name are valid XML Names.
     pub local_name_valid: bool,
     // Note: An absent prefix is considered valid, but an empty one is invalid.
@@ -160,20 +235,54 @@ pub struct Attribute {
 }
 
 impl Attribute {
-    /// Returns the local name portion of the attribute's key.
-    pub fn local_name(&self) -> Vec<u8> {
-        // Keys produced by the parser are always valid UTF-8 (quick-xml validates them).
-        let Ok(key) = str::from_utf8(&self.key) else {
-            return self.key.clone();
-        };
-        QName(key).local_name().into_inner().into()
+    fn from_parts(key: &[u8], expanded_value: &[u8], decomposed: DecomposedQName<'_>) -> Self {
+        let mut buf = Vec::with_capacity(key.len() + expanded_value.len());
+        buf.extend_from_slice(key);
+        // https://www.w3.org/TR/xml/#AVNormalize says to expand entities before normalizing
+        // whitespace.
+        append_normalized_whitespace(&mut buf, expanded_value);
+        Self {
+            buf,
+            key_len: key.len(),
+            prefix_len: decomposed.prefix.len(),
+            has_prefix: decomposed.has_prefix,
+            local_name_valid: decomposed.local_name_valid,
+            prefix_valid: decomposed.prefix_valid,
+        }
     }
 
-    /// Returns the namespace prefix of the attribute's key.
-    pub fn namespace_prefix(&self) -> Option<Vec<u8>> {
-        // Keys produced by the parser are always valid UTF-8 (quick-xml validates them).
-        let key = str::from_utf8(&self.key).ok()?;
-        QName(key).prefix().map(|prefix| prefix.into_inner().into())
+    /// Returns the attribute's qualified key bytes.
+    pub fn key(&self) -> &[u8] {
+        self.buf.get(..self.key_len).unwrap_or(b"")
+    }
+
+    /// Returns the local name portion of the attribute's key as a slice into `self.key()`.
+    pub fn local_name(&self) -> &[u8] {
+        let key = self.key();
+        if self.has_prefix {
+            self.prefix_len.checked_add(1).and_then(|start| key.get(start..)).unwrap_or(key)
+        } else {
+            key
+        }
+    }
+
+    /// Returns true if the attribute's key contains a `:` namespace prefix separator.
+    pub fn has_prefix(&self) -> bool {
+        self.has_prefix
+    }
+
+    /// Returns the namespace prefix bytes of `self.key()`, or an empty slice if `!has_prefix()`.
+    pub fn prefix(&self) -> &[u8] {
+        if self.has_prefix {
+            self.key().get(..self.prefix_len).unwrap_or(b"")
+        } else {
+            b""
+        }
+    }
+
+    /// Returns the normalized attribute value bytes.
+    pub fn value(&self) -> &[u8] {
+        self.buf.get(self.key_len..).unwrap_or(b"")
     }
 }
 
@@ -309,11 +418,39 @@ fn expand_entities_in_attribute_value(
 #[derive(Debug, Default)]
 pub struct Attributes<'a> {
     inner: Option<QuickAttributes<'a>>,
+    invalid_offset: bool,
     resolving_namespaces: bool,
     yield_xmlns_attributes: bool,
 }
 
 impl<'a> Attributes<'a> {
+    /// Creates an attribute iterator over `raw_tag[name_len..]` lazily on demand.
+    ///
+    /// Validates that `name_len` is an in-bounds UTF-8 character boundary of `raw_tag` before
+    /// constructing `QuickAttributes`, failing closed on the first `next_attribute()` call instead
+    /// of panicking across FFI.
+    pub fn create(
+        raw_tag: &'a str,
+        name_len: usize,
+        resolving_namespaces: bool,
+        yield_xmlns_attributes: bool,
+    ) -> Self {
+        if raw_tag.get(name_len..).is_none() {
+            return Self {
+                inner: None,
+                invalid_offset: true,
+                resolving_namespaces: false,
+                yield_xmlns_attributes: false,
+            };
+        }
+        Self {
+            inner: Some(QuickAttributes::new(raw_tag, name_len)),
+            invalid_offset: false,
+            resolving_namespaces,
+            yield_xmlns_attributes,
+        }
+    }
+
     /// Forwards `Iterator::next` so that Crubit can bridge it into C++.
     pub fn next_attribute(&mut self) -> Result<Option<Attribute>, Vec<u8>> {
         <Self as Iterator>::next(self).transpose()
@@ -324,6 +461,10 @@ impl<'a> Iterator for Attributes<'a> {
     type Item = Result<Attribute, Vec<u8>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.invalid_offset {
+            self.invalid_offset = false;
+            return Some(Err(b"Invalid tag name offset.".to_vec()));
+        }
         let Some(inner) = &mut self.inner else {
             return None;
         };
@@ -335,27 +476,28 @@ impl<'a> Iterator for Attributes<'a> {
                         Ok(expanded) => expanded,
                         Err(err) => return Some(Err(err.into())),
                     };
-                    let (local_name_valid, prefix_valid) = compute_validity(&attr.key);
-                    if local_name_valid && self.resolving_namespaces && !self.yield_xmlns_attributes
+                    let decomposed = decompose_and_validate(attr.key);
+                    if decomposed.local_name_valid
+                        && self.resolving_namespaces
+                        && !self.yield_xmlns_attributes
                     {
-                        let (local, prefix) = attr.key.decompose();
-                        if match prefix {
-                            Some(p) => p.as_ref() == "xmlns",
-                            None => local.as_ref() == "xmlns",
-                        } {
+                        let is_xmlns = if decomposed.has_prefix {
+                            decomposed.prefix == b"xmlns"
+                        } else {
+                            decomposed.local_name == b"xmlns"
+                        };
+                        if is_xmlns {
                             // `xmlns` are not usual attributes, and the parser already
                             // transformed that information into namespace resolution. Let's
                             // match what libxml2 was doing and not return these attributes.
                             continue;
                         }
                     }
-                    return Some(Ok(Attribute {
-                        key: attr.key.into_inner().into(),
-                        // https://www.w3.org/TR/xml/#AVNormalize says to expand entities before normalizing whitespace.
-                        value: normalize_whitespace(&expanded),
-                        local_name_valid,
-                        prefix_valid,
-                    }));
+                    return Some(Ok(Attribute::from_parts(
+                        attr.key.into_inner().as_bytes(),
+                        &expanded,
+                        decomposed,
+                    )));
                 }
                 Err(err) => return Some(Err(err.to_string().into())),
             }
@@ -383,19 +525,32 @@ pub enum EventType {
     Eof,
 }
 
-/// [XmlEvent] wraps a `Event` to allow bridging into C++. See
-/// https://docs.rs/quick-xml/latest/quick_xml/events/enum.Event.html for the wrapped type.
+/// [XmlEvent] carries zero-copy subslices and validated byte offsets of `QuickReader`'s immutable
+/// input `source: &'a str` for tag names, subtree substrings, raw start-tag bytes, and raw content
+/// so C++ can read them across Crubit FFI without per-tag heap allocations.
 /// NOTE: b/262737383 - Change once Rust Enum is supported by Crubit.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct XmlEvent<'a> {
-    event: Event<'a>,
-    resolving_namespaces: bool,
-    yield_xmlns_attributes: bool,
+    pub event_type: EventType,
     // Captures whether the namespace and local name are valid XML Names. These are only set for
     // Start, Empty and End events.
     pub local_name_valid: bool,
     // Note: An absent prefix is considered valid, but an empty one is invalid.
     pub prefix_valid: bool,
+    pub has_prefix: bool,
+    pub has_substrings: bool,
+    pub resolving_namespaces: bool,
+    pub yield_xmlns_attributes: bool,
+    pub qname: &'a [u8],
+    pub local_name: &'a [u8],
+    pub prefix: &'a [u8],
+    pub subtree_inner_begin: usize,
+    pub subtree_inner_end: usize,
+    pub subtree_outer_begin: usize,
+    pub subtree_outer_end: usize,
+    pub raw_tag: &'a str,
+    pub name_len: usize,
+    pub raw_content: &'a [u8],
     expanded_entity: ExpandedEntity, // Only set for GeneralRef events.
 }
 
@@ -404,18 +559,38 @@ pub struct XmlEvent<'a> {
 /// go/crubit/rust/movable_types for more.
 impl<'a> Default for XmlEvent<'a> {
     fn default() -> Self {
-        Self {
-            event: Event::Eof,
-            resolving_namespaces: false,
-            yield_xmlns_attributes: false,
-            local_name_valid: false,
-            prefix_valid: false,
-            expanded_entity: ExpandedEntity::EMPTY,
-        }
+        Self::eof()
     }
 }
 
 impl<'a> XmlEvent<'a> {
+    const fn eof() -> Self {
+        Self {
+            event_type: EventType::Eof,
+            local_name_valid: false,
+            prefix_valid: false,
+            has_prefix: false,
+            has_substrings: false,
+            resolving_namespaces: false,
+            yield_xmlns_attributes: false,
+            qname: b"",
+            local_name: b"",
+            prefix: b"",
+            subtree_inner_begin: 0,
+            subtree_inner_end: 0,
+            subtree_outer_begin: 0,
+            subtree_outer_end: 0,
+            raw_tag: "",
+            name_len: 0,
+            raw_content: b"",
+            expanded_entity: ExpandedEntity::EMPTY,
+        }
+    }
+
+    const fn content_event(event_type: EventType, raw_content: &'a [u8]) -> Self {
+        Self { event_type, raw_content, ..Self::eof() }
+    }
+
     /// For `GeneralRef` events, returns the expanded UTF-8 bytes (empty for unknown named
     /// entities or non-`GeneralRef` events).
     ///
@@ -424,90 +599,22 @@ impl<'a> XmlEvent<'a> {
     pub fn expanded_entity(&self) -> &[u8] {
         self.expanded_entity.as_slice()
     }
-    pub fn event_type(self: &XmlEvent<'a>) -> EventType {
-        match &self.event {
-            Event::Start(_) => EventType::Start,
-            Event::End(_) => EventType::End,
-            Event::Empty(_) => EventType::Empty,
-            Event::Text(_) => EventType::Text,
-            Event::CData(_) => EventType::CData,
-            Event::Comment(_) => EventType::Comment,
-            Event::Decl(_) => EventType::Decl,
-            Event::PI(_) => EventType::PI,
-            Event::DocType(_) => EventType::DocType,
-            Event::GeneralRef(_) => EventType::GeneralRef,
-            Event::Eof => EventType::Eof,
-        }
+
+    #[cfg(test)]
+    fn content(&self) -> Vec<u8> {
+        normalize_line_endings(self.raw_content)
     }
 
-    /// For `Start`, `Empty` and `End` events, returns the tag name without namespace prefix. For
-    /// other events, returns an empty string. The copy is necessary, because the name is decoded
-    /// and thus potentially no longer a substring of the input.
-    pub fn local_name(self: &'a XmlEvent<'a>) -> Vec<u8> {
-        match &self.event {
-            Event::Start(bytes_start) => bytes_start.local_name().as_ref().into(),
-            Event::Empty(bytes_start) => bytes_start.local_name().as_ref().into(),
-            Event::End(bytes_end) => bytes_end.local_name().as_ref().into(),
-            _ => b"".as_slice().into(),
-        }
-    }
-
-    /// For `Start`, `Empty` and `End` events, returns the qualified tag name.
-    pub fn qname(self: &'a XmlEvent<'a>) -> Vec<u8> {
-        match &self.event {
-            Event::Start(bytes_start) => bytes_start.name().0.into(),
-            Event::Empty(bytes_start) => bytes_start.name().0.into(),
-            Event::End(bytes_end) => bytes_end.name().0.into(),
-            _ => b"".as_slice().into(),
-        }
-    }
-
-    /// For `Start`, `Empty` and `End` events, returns the tag name's namespace prefix, if any.
-    /// Otherwise returns an empty string.
-    pub fn namespace_prefix(self: &'a XmlEvent<'a>) -> Option<Vec<u8>> {
-        match &self.event {
-            Event::Start(bytes_start) => {
-                bytes_start.name().prefix().map(|prefix| prefix.into_inner().into())
-            }
-            Event::Empty(bytes_start) => {
-                bytes_start.name().prefix().map(|prefix| prefix.into_inner().into())
-            }
-            Event::End(bytes_end) => {
-                bytes_end.name().prefix().map(|prefix| prefix.into_inner().into())
-            }
-            _ => None,
-        }
-    }
-
-    /// For `Text`, `Comment`, `DocType` and `CData` events, returns the content. For other events,
-    /// returns an empty string.
-    pub fn content(self: &XmlEvent<'a>) -> Vec<u8> {
-        let content: &[u8] = match &self.event {
-            Event::Text(bytes_text) => bytes_text.deref().as_bytes(),
-            Event::Comment(bytes_text) => bytes_text.deref().as_bytes(),
-            Event::DocType(bytes_text) => bytes_text.deref().as_bytes(),
-            Event::CData(bytes_cdata) => bytes_cdata.deref().as_bytes(),
-            Event::Decl(bytes_decl) => bytes_decl.deref().as_bytes(),
-            Event::PI(bytes_pi) => bytes_pi.deref().as_bytes(),
-            Event::GeneralRef(bytes_ref) => bytes_ref.deref().as_bytes(),
-            _ => "".as_bytes(),
-        };
-        normalize_line_endings(content)
-    }
-
-    /// For `Start` and `Empty` events, returns the attributes.
-    pub fn attrs(self: &'a mut XmlEvent<'a>) -> Attributes<'a> {
-        match &self.event {
-            Event::Start(bytes_start) | Event::Empty(bytes_start) => Attributes {
-                inner: Some(bytes_start.attributes().clone()),
-                resolving_namespaces: self.resolving_namespaces,
-                yield_xmlns_attributes: self.yield_xmlns_attributes,
-            },
-            _ => Attributes {
-                inner: None,
-                resolving_namespaces: false,
-                yield_xmlns_attributes: false,
-            },
+    #[cfg(test)]
+    fn attrs(&self) -> Attributes<'a> {
+        match self.event_type {
+            EventType::Start | EventType::Empty => Attributes::create(
+                self.raw_tag,
+                self.name_len,
+                self.resolving_namespaces,
+                self.yield_xmlns_attributes,
+            ),
+            _ => Attributes::default(),
         }
     }
 }
@@ -546,12 +653,12 @@ impl Default for ReaderConfig {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Range {
-    pub outer_begin: usize,
-    pub inner_begin: usize,
-    pub inner_end: usize,
-    pub outer_end: usize,
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Range {
+    outer_begin: usize,
+    inner_begin: usize,
+    inner_end: usize,
+    outer_end: usize,
 }
 
 /// Byte offsets `[begin, end)` into the input.
@@ -601,23 +708,26 @@ impl<'a> Reader<'a> {
 /// # FFI Lifetime and Aliasing Invariant
 ///
 /// `QuickReader<'a>` and any [`XmlEvent<'a>`](XmlEvent) or [`Attributes<'a>`](Attributes) derived
-/// from it borrow the input slice `source: &'a str` passed to [`Self::create`] or
-/// [`Self::create_with_config`]. Because Crubit does not enforce Rust borrow lifetimes across the
-/// C++ FFI boundary, C++ callers must guarantee that the backing memory of `source` stays valid,
-/// unmoved (including no small-string-optimization relocation), and unmutated (no mutable aliasing)
-/// for the entire lifetime of the returned `QuickReader<'a>` and any derived events or attribute
-/// iterators.
+/// from it borrow the input slice `source: &'a str` passed to [`Self::create_with_config`].
+/// Because Crubit does not enforce Rust borrow lifetimes across the C++ FFI boundary, C++ callers
+/// must guarantee that the backing memory of `source` stays valid, unmoved (including no
+/// small-string-optimization relocation), and unmutated (no mutable aliasing) for the entire
+/// lifetime of the returned `QuickReader<'a>` and any derived events or attribute iterators.
 ///
 /// The C++ wrapper (`security::xml::QuickReader`) enforces this automatically for
-/// `CreateOwning*` by owning a heap-allocated `std::unique_ptr<const std::string>` dropped after
-/// this Rust reader, and via explicit caller preconditions for `CreateBorrowing*`.
+/// `CreateOwning*` by sharing a heap-allocated `std::shared_ptr<const std::string>` across the
+/// reader and any derived handles that borrow from `source`, and via explicit caller preconditions
+/// for `CreateBorrowing*`.
 ///
 /// NOTE: b/259749095 - Use the `quick_xml` type directly, once generics is supported by Crubit.
 pub struct QuickReader<'a> {
+    source: &'a str,
     reader: Reader<'a>,
+    expand_empty_elements: bool,
     ranges: Option<Result<Vec<Range>, String>>, // empty if the XML substrings feature is disabled
     start_event_count: usize,                   /* how many start and empty events have been
                                                  * parsed so far */
+    last_start_qname: Option<&'a str>,
     yield_xmlns_attributes: bool,
     // quick-xml skips a leading byte order mark without counting it in its positions, so this is
     // added to them to get offsets into the input.
@@ -632,9 +742,12 @@ pub struct QuickReader<'a> {
 impl<'a> Default for QuickReader<'a> {
     fn default() -> Self {
         Self {
+            source: "",
             reader: Reader::Plain(quick_xml::reader::Reader::<&'a [u8]>::from_str("")),
+            expand_empty_elements: false,
             ranges: None,
             start_event_count: 0,
+            last_start_qname: None,
             yield_xmlns_attributes: false,
             bom_len: 0,
             last_event_span: Span::default(),
@@ -686,8 +799,8 @@ impl<'a> QuickReader<'a> {
                     check_name_len(b.name().as_ref())?;
                     tag_ranges.push(Range {
                         outer_begin: start_index,
-                        inner_begin: 0,
-                        inner_end: 0,
+                        inner_begin: end_index,
+                        inner_end: end_index,
                         outer_end: end_index,
                     });
                     start_event_count += 1;
@@ -727,9 +840,12 @@ impl<'a> QuickReader<'a> {
             Reader::Ns(ns_reader)
         };
         Ok(Self {
+            source,
             reader,
+            expand_empty_elements: config.expand_empty_elements,
             ranges,
             start_event_count: 0,
+            last_start_qname: None,
             yield_xmlns_attributes: config.yield_xmlns_attributes,
             bom_len,
             last_event_span: Span::default(),
@@ -737,26 +853,77 @@ impl<'a> QuickReader<'a> {
         })
     }
 
-    /// Creates a new reader with default configuration, borrowing from `source`.
-    ///
-    /// See [`Self::create_with_config`] for the FFI lifetime and no-mutable-aliasing invariant on
-    /// `source`.
-    pub fn create(source: &'a str) -> Result<Self, XmlError> {
+    #[cfg(test)]
+    fn create(source: &'a str) -> Result<Self, XmlError> {
         Self::create_with_config(source, ReaderConfig::default())
-    }
-
-    fn update_start_event_count(&mut self, event: &Event<'a>) {
-        match &event {
-            Event::Start(_) | Event::Empty(_) => {
-                self.start_event_count += 1;
-            }
-            _ => {}
-        }
     }
 
     /// Converts a quick-xml position into an offset into the input.
     fn input_offset(&self, position: u64) -> usize {
         position as usize + self.bom_len
+    }
+
+    /// Recovers start-tag tracking (`start_event_count` and `last_start_qname`) when `NsReader`
+    /// rejects a syntactically well-formed start or empty tag with `QuickXmlError::Namespace`.
+    fn recover_start_from_span(&mut self, begin: usize, end: usize) {
+        let Some(span_slice) = self.source.get(begin..end) else {
+            self.last_start_qname = None;
+            return;
+        };
+        let mut plain = PlainReader::from_str(span_slice);
+        plain.config_mut().expand_empty_elements = self.expand_empty_elements;
+        match plain.read_event() {
+            Ok(Event::Start(bytes_start)) => {
+                self.start_event_count += 1;
+                self.last_start_qname = subslice_str(self.source, bytes_start.name().into_inner());
+            }
+            Ok(Event::Empty(_)) => {
+                self.start_event_count += 1;
+                self.last_start_qname = None;
+            }
+            _ => {
+                self.last_start_qname = None;
+            }
+        }
+    }
+
+    /// Returns the validated subtree byte range for the start/empty tag just counted in
+    /// `self.start_event_count`.
+    fn current_subtree_range(&self) -> Result<Option<Range>, XmlError> {
+        let Some(ranges) = &self.ranges else {
+            return Ok(None);
+        };
+        let ranges = match ranges {
+            Ok(ranges) => ranges,
+            Err(err) => return Err(XmlError::invalid_argument(format!("Range is not ok: {err}"))),
+        };
+        if self.start_event_count == 0 {
+            return Err(XmlError::failed_precondition(
+                "Range is not ok: Have not read a start tag (yet).",
+            ));
+        }
+        let Some(&range) = ranges.get(self.start_event_count - 1) else {
+            return Err(XmlError::internal(
+                "Range is not ok: Missing data, undercounted start tags.",
+            ));
+        };
+        let len = self.source.len();
+        if range.outer_begin >= len
+            || range.outer_end > len
+            || range.outer_begin > range.inner_begin
+            || range.inner_begin > range.inner_end
+            || range.inner_end > range.outer_end
+        {
+            return Err(XmlError::failed_precondition("Range is not ok: Out-of-bounds tag range."));
+        }
+        if self.source.get(range.outer_begin..range.outer_end).is_none()
+            || self.source.get(range.inner_begin..range.inner_end).is_none()
+        {
+            return Err(XmlError::failed_precondition(
+                "Range is not ok: Non-UTF-8 boundary in tag range.",
+            ));
+        }
+        Ok(Some(range))
     }
 
     /// Parses and returns the next event.
@@ -766,49 +933,182 @@ impl<'a> QuickReader<'a> {
             Ok(event) => {
                 self.last_event_span =
                     Span { begin, end: self.input_offset(self.reader.buffer_position()) };
-                self.update_start_event_count(&event);
-                let mut result = XmlEvent {
-                    event,
-                    resolving_namespaces: match self.reader {
-                        Reader::Plain(_) => false,
-                        Reader::Ns(_) => true,
-                    },
-                    yield_xmlns_attributes: self.yield_xmlns_attributes,
-                    ..Default::default()
-                };
-                match &result.event {
-                    Event::Start(bytes_start) | Event::Empty(bytes_start) => {
-                        let name = bytes_start.name();
-                        if let Err(e) = check_name_len(name.as_ref()) {
+                let resolving_namespaces = matches!(self.reader, Reader::Ns(_));
+                let yield_xmlns_attributes = self.yield_xmlns_attributes;
+                match event {
+                    Event::Start(bytes_start) => {
+                        self.start_event_count += 1;
+                        let raw_tag = slice_from_source(self.source, bytes_start.deref())?;
+                        let name_len = bytes_start.name().as_ref().len();
+                        let Some(qname_str) = raw_tag.get(..name_len) else {
+                            return Err(XmlError::internal("Invalid tag name span."));
+                        };
+                        self.last_start_qname = Some(qname_str);
+                        if let Err(e) = check_name_len(qname_str) {
                             self.last_error_position = begin;
                             return Err(XmlError::invalid_argument(e));
                         }
-                        (result.local_name_valid, result.prefix_valid) = compute_validity(&name);
+                        let range = self.current_subtree_range()?;
+                        let decomposed = decompose_and_validate(QName(qname_str));
+                        let (
+                            has_substrings,
+                            subtree_inner_begin,
+                            subtree_inner_end,
+                            subtree_outer_begin,
+                            subtree_outer_end,
+                        ) = match range {
+                            Some(r) => {
+                                (true, r.inner_begin, r.inner_end, r.outer_begin, r.outer_end)
+                            }
+                            None => (false, 0, 0, 0, 0),
+                        };
+                        Ok(XmlEvent {
+                            event_type: EventType::Start,
+                            local_name_valid: decomposed.local_name_valid,
+                            prefix_valid: decomposed.prefix_valid,
+                            has_prefix: decomposed.has_prefix,
+                            has_substrings,
+                            resolving_namespaces,
+                            yield_xmlns_attributes,
+                            qname: qname_str.as_bytes(),
+                            local_name: decomposed.local_name,
+                            prefix: decomposed.prefix,
+                            subtree_inner_begin,
+                            subtree_inner_end,
+                            subtree_outer_begin,
+                            subtree_outer_end,
+                            raw_tag,
+                            name_len,
+                            ..XmlEvent::eof()
+                        })
+                    }
+                    Event::Empty(bytes_start) => {
+                        self.start_event_count += 1;
+                        self.last_start_qname = None;
+                        let raw_tag = slice_from_source(self.source, bytes_start.deref())?;
+                        let name_len = bytes_start.name().as_ref().len();
+                        let Some(qname_str) = raw_tag.get(..name_len) else {
+                            return Err(XmlError::internal("Invalid tag name span."));
+                        };
+                        if let Err(e) = check_name_len(qname_str) {
+                            self.last_error_position = begin;
+                            return Err(XmlError::invalid_argument(e));
+                        }
+                        let range = self.current_subtree_range()?;
+                        let decomposed = decompose_and_validate(QName(qname_str));
+                        let (
+                            has_substrings,
+                            subtree_inner_begin,
+                            subtree_inner_end,
+                            subtree_outer_begin,
+                            subtree_outer_end,
+                        ) = match range {
+                            Some(r) => {
+                                (true, r.inner_begin, r.inner_end, r.outer_begin, r.outer_end)
+                            }
+                            None => (false, 0, 0, 0, 0),
+                        };
+                        Ok(XmlEvent {
+                            event_type: EventType::Empty,
+                            local_name_valid: decomposed.local_name_valid,
+                            prefix_valid: decomposed.prefix_valid,
+                            has_prefix: decomposed.has_prefix,
+                            has_substrings,
+                            resolving_namespaces,
+                            yield_xmlns_attributes,
+                            qname: qname_str.as_bytes(),
+                            local_name: decomposed.local_name,
+                            prefix: decomposed.prefix,
+                            subtree_inner_begin,
+                            subtree_inner_end,
+                            subtree_outer_begin,
+                            subtree_outer_end,
+                            raw_tag,
+                            name_len,
+                            ..XmlEvent::eof()
+                        })
                     }
                     Event::End(bytes_end) => {
-                        let name = bytes_end.name();
-                        if let Err(e) = check_name_len(name.as_ref()) {
+                        let prev_start_qname = self.last_start_qname.take();
+                        let name_str = bytes_end.name().into_inner();
+                        if let Err(e) = check_name_len(name_str) {
                             self.last_error_position = begin;
                             return Err(XmlError::invalid_argument(e));
                         }
-                        (result.local_name_valid, result.prefix_valid) = compute_validity(&name);
+                        let qname_str =
+                            slice_end_tag_name(self.source, prev_start_qname, name_str)?;
+                        let decomposed = decompose_and_validate(QName(qname_str));
+                        Ok(XmlEvent {
+                            event_type: EventType::End,
+                            local_name_valid: decomposed.local_name_valid,
+                            prefix_valid: decomposed.prefix_valid,
+                            has_prefix: decomposed.has_prefix,
+                            resolving_namespaces,
+                            yield_xmlns_attributes,
+                            qname: qname_str.as_bytes(),
+                            local_name: decomposed.local_name,
+                            prefix: decomposed.prefix,
+                            ..XmlEvent::eof()
+                        })
                     }
-                    Event::GeneralRef(bytes_ref) => match expand(bytes_ref.deref().as_bytes()) {
-                        Ok(expanded) => result.expanded_entity = expanded,
-                        Err(e) => {
-                            self.last_error_position = begin;
-                            return Err(XmlError::invalid_argument(e));
-                        }
-                    },
-                    _ => {}
-                };
-                Ok(result)
+                    Event::Text(b) => Ok(XmlEvent::content_event(
+                        EventType::Text,
+                        slice_from_source(self.source, b.deref())?.as_bytes(),
+                    )),
+                    Event::CData(b) => Ok(XmlEvent::content_event(
+                        EventType::CData,
+                        slice_from_source(self.source, b.deref())?.as_bytes(),
+                    )),
+                    Event::Comment(b) => Ok(XmlEvent::content_event(
+                        EventType::Comment,
+                        slice_from_source(self.source, b.deref())?.as_bytes(),
+                    )),
+                    Event::Decl(b) => Ok(XmlEvent::content_event(
+                        EventType::Decl,
+                        slice_from_source(self.source, b.deref())?.as_bytes(),
+                    )),
+                    Event::PI(b) => Ok(XmlEvent::content_event(
+                        EventType::PI,
+                        slice_from_source(self.source, b.deref())?.as_bytes(),
+                    )),
+                    Event::DocType(b) => Ok(XmlEvent::content_event(
+                        EventType::DocType,
+                        slice_from_source(self.source, b.deref())?.as_bytes(),
+                    )),
+                    Event::GeneralRef(bytes_ref) => {
+                        let raw_ref = slice_from_source(self.source, bytes_ref.deref())?.as_bytes();
+                        let expanded_entity = match expand(raw_ref) {
+                            Ok(expanded) => expanded,
+                            Err(e) => {
+                                self.last_error_position = begin;
+                                return Err(XmlError::invalid_argument(e));
+                            }
+                        };
+                        Ok(XmlEvent {
+                            event_type: EventType::GeneralRef,
+                            raw_content: raw_ref,
+                            expanded_entity,
+                            ..XmlEvent::eof()
+                        })
+                    }
+                    Event::Eof => {
+                        self.last_start_qname = None;
+                        Ok(XmlEvent::eof())
+                    }
+                }
             }
             Err(err) => {
-                self.last_error_position = match err {
-                    QuickXmlError::Namespace(_) => begin,
-                    _ => self.input_offset(self.reader.error_position()),
-                };
+                let end = self.input_offset(self.reader.buffer_position());
+                match err {
+                    QuickXmlError::Namespace(_) => {
+                        self.recover_start_from_span(begin, end);
+                        self.last_error_position = begin;
+                    }
+                    _ => {
+                        self.last_start_qname = None;
+                        self.last_error_position = self.input_offset(self.reader.error_position());
+                    }
+                }
                 let code = match err {
                     QuickXmlError::Io(_) => XmlErrorCode::Internal,
                     _ => XmlErrorCode::InvalidArgument,
@@ -827,26 +1127,6 @@ impl<'a> QuickReader<'a> {
     /// e.g. the `<` of a malformed tag. 0 if there was no error.
     pub fn last_error_position(&self) -> usize {
         self.last_error_position
-    }
-
-    /// Returns the range of the subtree rooted at the last current event that was a start tag.
-    /// The range is [start, end), i.e., the start index belongs to the range, but the end index
-    /// does not.
-    pub fn subtree_range(&self) -> Result<Option<Range>, XmlError> {
-        let Some(ranges) = &self.ranges else {
-            return Ok(None);
-        };
-        let ranges = match ranges {
-            Ok(ranges) => ranges,
-            Err(err) => return Err(XmlError::invalid_argument(err.as_str())),
-        };
-        if self.start_event_count == 0 {
-            return Err(XmlError::failed_precondition("Have not read a start tag (yet)."));
-        }
-        if self.start_event_count > ranges.len() {
-            return Err(XmlError::internal("Missing data, undercounted start tags."));
-        }
-        Ok(Some(ranges[self.start_event_count - 1]))
     }
 
     /// Resolves the given qualified name to a namespace URI + the local name.
@@ -953,6 +1233,33 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
+    fn attr_prefix(attr: &Attribute) -> Option<&[u8]> {
+        attr.has_prefix().then(|| attr.prefix())
+    }
+
+    fn expected_attribute(
+        key: &[u8],
+        value: &[u8],
+        local_name_valid: bool,
+        prefix_valid: bool,
+    ) -> Attribute {
+        let (has_prefix, prefix_len) = match key.iter().position(|&b| b == b':') {
+            Some(pos) => (true, pos),
+            None => (false, 0),
+        };
+        let mut buf = Vec::with_capacity(key.len() + value.len());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(value);
+        Attribute {
+            buf,
+            key_len: key.len(),
+            prefix_len,
+            has_prefix,
+            local_name_valid,
+            prefix_valid,
+        }
+    }
+
     #[gtest]
     fn test_fail_closed_xml_error_code_default() {
         expect_eq!(XmlErrorCode::default(), XmlErrorCode::Internal);
@@ -1013,15 +1320,15 @@ mod tests {
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Empty)?;
         let mut attrs = event.attrs();
         for value in ["", "     ", " x  y  z  "] {
             let opt_attribute = attrs.next();
             verify_true!(opt_attribute.is_some())?;
             let attribute = opt_attribute.unwrap();
             verify_true!(attribute.is_ok())?;
-            expect_eq!(attribute.unwrap().value.as_slice(), value.as_bytes());
+            expect_eq!(attribute.unwrap().value(), value.as_bytes());
         }
         verify_true!(attrs.next().is_none())?;
         Ok(())
@@ -1035,24 +1342,24 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        expect_eq!(event.local_name().as_slice(), "dům".as_bytes());
+        verify_eq!(event.event_type, EventType::Start)?;
+        expect_eq!(event.local_name, "dům".as_bytes());
         expect_true!(event.local_name_valid);
         expect_true!(event.prefix_valid);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
-        expect_eq!(event.local_name().as_slice(), "ušomic-žlababa".as_bytes());
+        verify_eq!(event.event_type, EventType::Empty)?;
+        expect_eq!(event.local_name, "ušomic-žlababa".as_bytes());
         expect_true!(event.local_name_valid);
         expect_true!(event.prefix_valid);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::End)?;
-        expect_eq!(event.local_name().as_slice(), "dům".as_bytes());
+        verify_eq!(event.event_type, EventType::End)?;
+        expect_eq!(event.local_name, "dům".as_bytes());
         expect_true!(event.local_name_valid);
         expect_true!(event.prefix_valid);
         Ok(())
@@ -1066,24 +1373,24 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        expect_eq!(event.local_name().as_slice(), "-bar".as_bytes());
+        verify_eq!(event.event_type, EventType::Start)?;
+        expect_eq!(event.local_name, "-bar".as_bytes());
         expect_false!(event.local_name_valid);
         expect_false!(event.prefix_valid);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
-        expect_eq!(event.local_name().as_slice(), "-".as_bytes());
+        verify_eq!(event.event_type, EventType::Empty)?;
+        expect_eq!(event.local_name, "-".as_bytes());
         expect_false!(event.local_name_valid);
         expect_false!(event.prefix_valid);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::End)?;
-        expect_eq!(event.local_name().as_slice(), "-bar".as_bytes());
+        verify_eq!(event.event_type, EventType::End)?;
+        expect_eq!(event.local_name, "-bar".as_bytes());
         expect_false!(event.local_name_valid);
         expect_false!(event.prefix_valid);
         Ok(())
@@ -1097,8 +1404,8 @@ mod tests {
         // <test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Empty)?;
         let mut attrs = event.attrs();
         for (prefix, local) in [(None, "foo"), (None, "_bar"), (Some("âge"), "你好")] {
             let opt_attribute = attrs.next();
@@ -1107,12 +1414,12 @@ mod tests {
             verify_true!(attribute.is_ok())?;
             let attribute = attribute.unwrap();
             match prefix {
-                None => expect_false!(attribute.namespace_prefix().is_some()),
+                None => expect_false!(attr_prefix(&attribute).is_some()),
                 Some(prefix) => {
-                    expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes())
+                    expect_eq!(attr_prefix(&attribute).unwrap(), prefix.as_bytes())
                 }
             }
-            expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+            expect_eq!(attribute.local_name(), local.as_bytes());
             expect_true!(attribute.local_name_valid);
             expect_true!(attribute.prefix_valid);
         }
@@ -1128,8 +1435,8 @@ mod tests {
         // <test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Empty)?;
         let mut attrs = event.attrs();
         for (prefix, local) in [
             (None, "1foo"),
@@ -1144,12 +1451,12 @@ mod tests {
             verify_true!(attribute.is_ok())?;
             let attribute = attribute.unwrap();
             match prefix {
-                None => verify_false!(attribute.namespace_prefix().is_some())?,
+                None => verify_false!(attr_prefix(&attribute).is_some())?,
                 Some(prefix) => {
-                    expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes())
+                    expect_eq!(attr_prefix(&attribute).unwrap(), prefix.as_bytes())
                 }
             }
-            expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+            expect_eq!(attribute.local_name(), local.as_bytes());
             expect_false!(attribute.local_name_valid);
             expect_eq!(attribute.prefix_valid, true);
         }
@@ -1165,8 +1472,8 @@ mod tests {
         // <test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Empty)?;
         let mut attrs = event.attrs();
         let prefix = "";
         let local = "-";
@@ -1175,9 +1482,9 @@ mod tests {
         let attribute = opt_attribute.unwrap();
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
-        verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes());
-        expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+        verify_true!(attr_prefix(&attribute).is_some())?;
+        expect_eq!(attr_prefix(&attribute).unwrap(), prefix.as_bytes());
+        expect_eq!(attribute.local_name(), local.as_bytes());
         expect_false!(attribute.local_name_valid);
         expect_eq!(attribute.prefix_valid, false);
         verify_true!(attrs.next().is_none())?;
@@ -1191,7 +1498,7 @@ mod tests {
         loop {
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
-            let event_type = event.unwrap().event_type();
+            let event_type = event.unwrap().event_type;
             spans.push((event_type, reader.last_event_span()));
             if event_type == EventType::Eof {
                 return Ok(spans);
@@ -1237,11 +1544,15 @@ mod tests {
             ("<a>\n&#0;</a>", 4),
             ("<a>\n<b xmlns:xmlns='x'/></a>", 4),
         ] {
-            let mut reader = QuickReader::create(xml).unwrap();
+            let mut reader = QuickReader::create_with_config(
+                xml,
+                ReaderConfig { xml_substrings: false, ..Default::default() },
+            )
+            .unwrap();
             expect_eq!(reader.last_error_position(), 0);
             let error = loop {
                 match reader.next_event() {
-                    Ok(event) => verify_ne!(event.event_type(), EventType::Eof)?,
+                    Ok(event) => verify_ne!(event.event_type, EventType::Eof)?,
                     Err(error) => break error,
                 }
             };
@@ -1259,9 +1570,9 @@ mod tests {
         // <test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Start)?;
+        expect_eq!(event.local_name, b"test".as_slice());
         expect_true!(event.local_name_valid);
         expect_true!(event.prefix_valid);
         let mut attrs = event.attrs();
@@ -1269,15 +1580,7 @@ mod tests {
         verify_true!(opt_attribute.is_some())?;
         let attribute = opt_attribute.unwrap();
         verify_true!(attribute.is_ok())?;
-        expect_eq!(
-            attribute.unwrap(),
-            Attribute {
-                key: Vec::<u8>::from(b"b".as_slice()),
-                value: Vec::<u8>::from(b"c".as_slice()),
-                local_name_valid: true,
-                prefix_valid: true,
-            }
-        );
+        expect_eq!(attribute.unwrap(), expected_attribute(b"b", b"c", true, true));
         let opt_attribute = attrs.next();
         expect_true!(opt_attribute.is_none());
 
@@ -1285,15 +1588,15 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Text)?;
+        verify_eq!(event.event_type, EventType::Text)?;
         expect_eq!(event.content().as_slice(), b"inner".as_slice());
 
         // </test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::End)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        verify_eq!(event.event_type, EventType::End)?;
+        expect_eq!(event.local_name, b"test".as_slice());
         expect_true!(event.local_name_valid);
         expect_true!(event.prefix_valid);
 
@@ -1301,7 +1604,7 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Eof);
+        expect_eq!(event.event_type, EventType::Eof);
 
         Ok(())
     }
@@ -1314,9 +1617,9 @@ mod tests {
         // <test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Empty)?;
+        expect_eq!(event.local_name, b"test".as_slice());
         let mut attrs = event.attrs();
 
         for (expected_key, expected_value) in [
@@ -1331,8 +1634,8 @@ mod tests {
             let attribute = opt_attribute.unwrap();
             verify_true!(attribute.is_ok())?;
             let attribute = attribute.unwrap();
-            expect_eq!(attribute.key.as_slice(), expected_key.as_bytes());
-            expect_eq!(attribute.value.as_slice(), expected_value.as_bytes());
+            expect_eq!(attribute.key(), expected_key.as_bytes());
+            expect_eq!(attribute.value(), expected_value.as_bytes());
         }
 
         let opt_attribute = attrs.next();
@@ -1348,16 +1651,13 @@ mod tests {
         // <some:test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
-        verify_true!(event.namespace_prefix().is_some())?;
-        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
-        let qname = event.qname();
-        // The mut borrow of `reader` via `event` needs to stop before the next borrow below (in the
-        // `resolve_tag` call), so we also need to extract the attributes from the event now.
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Start)?;
+        expect_eq!(event.local_name, b"test".as_slice());
+        verify_true!(event.has_prefix)?;
+        expect_eq!(event.prefix, b"some".as_slice());
         let attr_pairs: Vec<Result<Attribute, Vec<u8>>> = event.attrs().collect();
-        let resolved_tag = reader.resolve_tag(&qname);
+        let resolved_tag = reader.resolve_tag(event.qname);
         verify_true!(resolved_tag.is_ok())?;
         let resolved_tag = resolved_tag.unwrap();
         expect_eq!(
@@ -1373,10 +1673,10 @@ mod tests {
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
-        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
-        verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
-        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        expect_eq!(attribute.local_name(), b"b".as_slice());
+        verify_true!(attr_prefix(&attribute).is_some())?;
+        expect_eq!(attr_prefix(&attribute).unwrap(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(attribute.key());
         verify_true!(resolved_attr.is_ok())?;
         let resolved_attr = resolved_attr.unwrap();
         expect_eq!(
@@ -1386,13 +1686,13 @@ mod tests {
                 local_name: Vec::<u8>::from(b"b".as_slice()),
             }
         );
-        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        expect_eq!(attribute.value(), b"c".as_slice());
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
         // The `xmlns:-` attribute's local name is invalid, so it is not part of namespace
         // resolution and thus returned among the other attributes.
-        expect_eq!(attribute.local_name().as_slice(), b"-".as_slice());
+        expect_eq!(attribute.local_name(), b"-".as_slice());
         expect_true!(attr_iter.next().is_none());
 
         // inner
@@ -1405,18 +1705,17 @@ mod tests {
                 );
             }
         };
-        verify_eq!(event.event_type(), EventType::Text)?;
+        verify_eq!(event.event_type, EventType::Text)?;
 
         // </some:test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::End)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
-        verify_true!(event.namespace_prefix().is_some())?;
-        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
-        let qname = event.qname();
-        let resolved_tag = reader.resolve_tag(&qname);
+        verify_eq!(event.event_type, EventType::End)?;
+        expect_eq!(event.local_name, b"test".as_slice());
+        verify_true!(event.has_prefix)?;
+        expect_eq!(event.prefix, b"some".as_slice());
+        let resolved_tag = reader.resolve_tag(event.qname);
         verify_true!(resolved_tag.is_ok())?;
         let resolved_tag = resolved_tag.unwrap();
         expect_eq!(
@@ -1442,14 +1741,13 @@ mod tests {
         // <some:test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
-        verify_true!(event.namespace_prefix().is_some())?;
-        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
-        let qname = event.qname();
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Start)?;
+        expect_eq!(event.local_name, b"test".as_slice());
+        verify_true!(event.has_prefix)?;
+        expect_eq!(event.prefix, b"some".as_slice());
         let attr_pairs: Vec<Result<Attribute, Vec<u8>>> = event.attrs().collect();
-        let resolved_tag = reader.resolve_tag(&qname);
+        let resolved_tag = reader.resolve_tag(event.qname);
         expect_false!(resolved_tag.is_ok());
 
         // Attributes
@@ -1457,12 +1755,12 @@ mod tests {
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
-        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
-        verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
-        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        expect_eq!(attribute.local_name(), b"b".as_slice());
+        verify_true!(attr_prefix(&attribute).is_some())?;
+        expect_eq!(attr_prefix(&attribute).unwrap(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(attribute.key());
         expect_false!(resolved_attr.is_ok());
-        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        expect_eq!(attribute.value(), b"c".as_slice());
         for (key, value, prefix_valid, local_name_valid) in [
             (b"xmlns:some".as_slice(), b"http://some.org".as_slice(), true, true),
             (b"xmlns:other", b"http://other.com", true, true),
@@ -1475,12 +1773,7 @@ mod tests {
             verify_true!(attribute.is_ok())?;
             expect_eq!(
                 attribute.unwrap(),
-                Attribute {
-                    key: Vec::<u8>::from(key),
-                    value: Vec::<u8>::from(value),
-                    local_name_valid,
-                    prefix_valid,
-                }
+                expected_attribute(key, value, local_name_valid, prefix_valid)
             );
         }
         expect_true!(attr_iter.next().is_none());
@@ -1499,14 +1792,13 @@ mod tests {
         // <some:test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        let mut event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
-        verify_true!(event.namespace_prefix().is_some())?;
-        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
-        let qname = event.qname();
+        let event = event.unwrap();
+        verify_eq!(event.event_type, EventType::Start)?;
+        expect_eq!(event.local_name, b"test".as_slice());
+        verify_true!(event.has_prefix)?;
+        expect_eq!(event.prefix, b"some".as_slice());
         let attr_pairs: Vec<Result<Attribute, Vec<u8>>> = event.attrs().collect();
-        let resolved_tag = reader.resolve_tag(&qname);
+        let resolved_tag = reader.resolve_tag(event.qname);
         verify_true!(resolved_tag.is_ok())?;
         let resolved_tag = resolved_tag.unwrap();
         expect_eq!(
@@ -1522,10 +1814,10 @@ mod tests {
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
-        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
-        verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
-        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        expect_eq!(attribute.local_name(), b"b".as_slice());
+        verify_true!(attr_prefix(&attribute).is_some())?;
+        expect_eq!(attr_prefix(&attribute).unwrap(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(attribute.key());
         verify_true!(resolved_attr.is_ok())?;
         let resolved_attr = resolved_attr.unwrap();
         expect_eq!(
@@ -1535,7 +1827,7 @@ mod tests {
                 local_name: Vec::<u8>::from(b"b".as_slice()),
             }
         );
-        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        expect_eq!(attribute.value(), b"c".as_slice());
         for (key, value, prefix_valid, local_name_valid) in [
             (b"xmlns:some".as_slice(), b"http://some.org".as_slice(), true, true),
             (b"xmlns:other", b"http://other.com", true, true),
@@ -1548,12 +1840,7 @@ mod tests {
             verify_true!(attribute.is_ok())?;
             expect_eq!(
                 attribute.unwrap(),
-                Attribute {
-                    key: Vec::<u8>::from(key),
-                    value: Vec::<u8>::from(value),
-                    local_name_valid,
-                    prefix_valid,
-                }
+                expected_attribute(key, value, local_name_valid, prefix_valid)
             );
         }
         expect_true!(attr_iter.next().is_none());
@@ -1562,18 +1849,17 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::Text)?;
+        verify_eq!(event.event_type, EventType::Text)?;
 
         // </some:test>
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        verify_eq!(event.event_type(), EventType::End)?;
-        expect_eq!(event.local_name().as_slice(), b"test".as_slice());
-        verify_true!(event.namespace_prefix().is_some())?;
-        expect_eq!(event.namespace_prefix().unwrap().as_slice(), b"some".as_slice());
-        let qname = event.qname();
-        let resolved_tag = reader.resolve_tag(&qname);
+        verify_eq!(event.event_type, EventType::End)?;
+        expect_eq!(event.local_name, b"test".as_slice());
+        verify_true!(event.has_prefix)?;
+        expect_eq!(event.prefix, b"some".as_slice());
+        let resolved_tag = reader.resolve_tag(event.qname);
         verify_true!(resolved_tag.is_ok())?;
         let resolved_tag = resolved_tag.unwrap();
         expect_eq!(
@@ -1591,34 +1877,31 @@ mod tests {
         for (prefix, offset) in [("", 0), ("\u{FEFF}", 3)] {
             let xml =
                 format!("{prefix}<outer><middle><inner>X</inner></middle><empty/><a>A</a></outer>");
-            let mut reader = QuickReader::create(&xml).unwrap();
+            let mut reader =
+                QuickReader::create_with_config(&xml, ReaderConfig::default()).unwrap();
 
             // <outer>
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::Start);
-            expect_eq!(event.local_name().as_slice(), b"outer".as_slice());
-            let range = reader.subtree_range();
-            verify_true!(range.is_ok())?;
-            let range = range.unwrap();
-            verify_true!(range.is_some())?;
-            let range = range.unwrap();
-            expect_that!(
-                range,
-                matches_pattern!(Range {
-                    outer_begin: eq(offset),
-                    inner_begin: eq(7 + offset),
-                    inner_end: eq(56 + offset),
-                    outer_end: eq(64 + offset),
-                })
+            expect_eq!(event.event_type, EventType::Start);
+            expect_eq!(event.local_name, b"outer".as_slice());
+            verify_true!(event.has_substrings)?;
+            expect_eq!(
+                (
+                    event.subtree_outer_begin,
+                    event.subtree_inner_begin,
+                    event.subtree_inner_end,
+                    event.subtree_outer_end,
+                ),
+                (offset, 7 + offset, 56 + offset, 64 + offset)
             );
             expect_eq!(
-                &xml[range.outer_begin..range.outer_end],
+                &xml[event.subtree_outer_begin..event.subtree_outer_end],
                 "<outer><middle><inner>X</inner></middle><empty/><a>A</a></outer>"
             );
             expect_eq!(
-                &xml[range.inner_begin..range.inner_end],
+                &xml[event.subtree_inner_begin..event.subtree_inner_end],
                 "<middle><inner>X</inner></middle><empty/><a>A</a>"
             );
 
@@ -1626,56 +1909,54 @@ mod tests {
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::Start);
-            expect_eq!(event.local_name().as_slice(), b"middle".as_slice());
-            let range = reader.subtree_range();
-            verify_true!(range.is_ok())?;
-            let range = range.unwrap();
-            verify_true!(range.is_some())?;
-            let range = range.unwrap();
-            expect_that!(
-                range,
-                matches_pattern!(Range {
-                    outer_begin: eq(7 + offset),
-                    inner_begin: eq(15 + offset),
-                    inner_end: eq(31 + offset),
-                    outer_end: eq(40 + offset),
-                })
+            expect_eq!(event.event_type, EventType::Start);
+            expect_eq!(event.local_name, b"middle".as_slice());
+            verify_true!(event.has_substrings)?;
+            expect_eq!(
+                (
+                    event.subtree_outer_begin,
+                    event.subtree_inner_begin,
+                    event.subtree_inner_end,
+                    event.subtree_outer_end,
+                ),
+                (7 + offset, 15 + offset, 31 + offset, 40 + offset)
             );
             expect_eq!(
-                &xml[range.outer_begin..range.outer_end],
+                &xml[event.subtree_outer_begin..event.subtree_outer_end],
                 "<middle><inner>X</inner></middle>"
             );
-            expect_eq!(&xml[range.inner_begin..range.inner_end], "<inner>X</inner>");
+            expect_eq!(
+                &xml[event.subtree_inner_begin..event.subtree_inner_end],
+                "<inner>X</inner>"
+            );
 
             // <inner>
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::Start);
-            expect_eq!(event.local_name().as_slice(), b"inner".as_slice());
-            let range = reader.subtree_range();
-            verify_true!(range.is_ok())?;
-            let range = range.unwrap();
-            verify_true!(range.is_some())?;
-            let range = range.unwrap();
-            expect_that!(
-                range,
-                matches_pattern!(Range {
-                    outer_begin: eq(15 + offset),
-                    inner_begin: eq(22 + offset),
-                    inner_end: eq(23 + offset),
-                    outer_end: eq(31 + offset),
-                })
+            expect_eq!(event.event_type, EventType::Start);
+            expect_eq!(event.local_name, b"inner".as_slice());
+            verify_true!(event.has_substrings)?;
+            expect_eq!(
+                (
+                    event.subtree_outer_begin,
+                    event.subtree_inner_begin,
+                    event.subtree_inner_end,
+                    event.subtree_outer_end,
+                ),
+                (15 + offset, 22 + offset, 23 + offset, 31 + offset)
             );
-            expect_eq!(&xml[range.outer_begin..range.outer_end], "<inner>X</inner>");
-            expect_eq!(&xml[range.inner_begin..range.inner_end], "X");
+            expect_eq!(
+                &xml[event.subtree_outer_begin..event.subtree_outer_end],
+                "<inner>X</inner>"
+            );
+            expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "X");
 
             // X
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::Text);
+            expect_eq!(event.event_type, EventType::Text);
             expect_eq!(event.content().as_slice(), b"X".as_slice());
 
             // </inner></middle>
@@ -1684,69 +1965,61 @@ mod tests {
                 let event = reader.next_event();
                 verify_true!(event.is_ok())?;
                 let event = event.unwrap();
-                expect_eq!(event.event_type(), EventType::End);
-                expect_eq!(event.local_name().as_slice(), name);
+                expect_eq!(event.event_type, EventType::End);
+                expect_eq!(event.local_name, name);
             }
 
             // <empty/>
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::Empty);
-            expect_eq!(event.local_name().as_slice(), b"empty".as_slice());
-            let range = reader.subtree_range();
-            verify_true!(range.is_ok())?;
-            let range = range.unwrap();
-            verify_true!(range.is_some())?;
-            let range = range.unwrap();
-            expect_that!(
-                range,
-                matches_pattern!(Range {
-                    outer_begin: eq(40 + offset),
-                    inner_begin: 0,
-                    inner_end: 0,
-                    outer_end: eq(48 + offset),
-                })
+            expect_eq!(event.event_type, EventType::Empty);
+            expect_eq!(event.local_name, b"empty".as_slice());
+            verify_true!(event.has_substrings)?;
+            expect_eq!(
+                (
+                    event.subtree_outer_begin,
+                    event.subtree_inner_begin,
+                    event.subtree_inner_end,
+                    event.subtree_outer_end,
+                ),
+                (40 + offset, 48 + offset, 48 + offset, 48 + offset)
             );
-            expect_eq!(&xml[range.outer_begin..range.outer_end], "<empty/>");
-            expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+            expect_eq!(&xml[event.subtree_outer_begin..event.subtree_outer_end], "<empty/>");
+            expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "");
 
             // <a>
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::Start);
-            expect_eq!(event.local_name().as_slice(), b"a".as_slice());
-            let range = reader.subtree_range();
-            verify_true!(range.is_ok())?;
-            let range = range.unwrap();
-            verify_true!(range.is_some())?;
-            let range = range.unwrap();
-            expect_that!(
-                range,
-                matches_pattern!(Range {
-                    outer_begin: eq(48 + offset),
-                    inner_begin: eq(51 + offset),
-                    inner_end: eq(52 + offset),
-                    outer_end: eq(56 + offset),
-                })
+            expect_eq!(event.event_type, EventType::Start);
+            expect_eq!(event.local_name, b"a".as_slice());
+            verify_true!(event.has_substrings)?;
+            expect_eq!(
+                (
+                    event.subtree_outer_begin,
+                    event.subtree_inner_begin,
+                    event.subtree_inner_end,
+                    event.subtree_outer_end,
+                ),
+                (48 + offset, 51 + offset, 52 + offset, 56 + offset)
             );
-            expect_eq!(&xml[range.outer_begin..range.outer_end], "<a>A</a>");
-            expect_eq!(&xml[range.inner_begin..range.inner_end], "A");
+            expect_eq!(&xml[event.subtree_outer_begin..event.subtree_outer_end], "<a>A</a>");
+            expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "A");
 
             // A
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::Text);
+            expect_eq!(event.event_type, EventType::Text);
             expect_eq!(event.content().as_slice(), b"A".as_slice());
 
             // </a>
             let event = reader.next_event();
             verify_true!(event.is_ok())?;
             let event = event.unwrap();
-            expect_eq!(event.event_type(), EventType::End);
-            expect_eq!(event.local_name().as_slice(), b"a".as_slice());
+            expect_eq!(event.event_type, EventType::End);
+            expect_eq!(event.local_name, b"a".as_slice());
         }
 
         Ok(())
@@ -1765,11 +2038,9 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Start);
-        expect_eq!(event.local_name().as_slice(), b"outer".as_slice());
-        let range = reader.subtree_range();
-        verify_true!(range.is_ok())?;
-        expect_true!(range.unwrap().is_none());
+        expect_eq!(event.event_type, EventType::Start);
+        expect_eq!(event.local_name, b"outer".as_slice());
+        expect_false!(event.has_substrings);
         Ok(())
     }
 
@@ -1779,12 +2050,42 @@ mod tests {
         let mut reader = QuickReader::create(xml).unwrap();
 
         let event = reader.next_event();
+        expect_true!(event.is_err());
+        expect_eq!(reader.last_error_position(), 0);
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_range_counts_byte_order_mark_and_utf8() -> Result<()> {
+        let xml = "\u{FEFF}<é>x</é>";
+        let mut reader = QuickReader::create(xml).unwrap();
+
+        let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Start);
-        expect_eq!(event.local_name().as_slice(), b"a".as_slice());
-        let range = reader.subtree_range();
-        expect_false!(range.is_ok());
+        verify_eq!(event.event_type, EventType::Start)?;
+        verify_true!(event.has_substrings)?;
+        expect_eq!(&xml[event.subtree_outer_begin..event.subtree_outer_end], "<é>x</é>");
+        expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "x");
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_attributes_create_invalid_offset_fails_closed() -> Result<()> {
+        // Byte offset 2 lands inside the 2-byte UTF-8 sequence of 'ů' in "dům".
+        let mut mid_utf8 = Attributes::create("dům a='1'", 2, true, false);
+        let first = mid_utf8.next_attribute();
+        expect_true!(first.is_err());
+        let second = mid_utf8.next_attribute();
+        verify_true!(second.is_ok())?;
+        expect_true!(second.unwrap().is_none());
+
+        // Out-of-bounds offset also fails closed without panicking.
+        let mut oob = Attributes::create("a b='1'", 999, true, false);
+        expect_true!(oob.next_attribute().is_err());
+        let oob_eof = oob.next_attribute();
+        verify_true!(oob_eof.is_ok())?;
+        expect_true!(oob_eof.unwrap().is_none());
         Ok(())
     }
 
@@ -1794,14 +2095,19 @@ mod tests {
         let mut reader = QuickReader::create(xml).unwrap();
 
         let event = reader.next_event().unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
-        let range = reader.subtree_range().unwrap().unwrap();
-        expect_that!(
-            range,
-            matches_pattern!(Range { outer_begin: 3, inner_begin: 0, inner_end: 0, outer_end: 7 })
+        verify_eq!(event.event_type, EventType::Empty)?;
+        verify_true!(event.has_substrings)?;
+        expect_eq!(
+            (
+                event.subtree_outer_begin,
+                event.subtree_inner_begin,
+                event.subtree_inner_end,
+                event.subtree_outer_end,
+            ),
+            (3, 7, 7, 7)
         );
-        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a/>");
-        expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+        expect_eq!(&xml[event.subtree_outer_begin..event.subtree_outer_end], "<a/>");
+        expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "");
         Ok(())
     }
 
@@ -1811,19 +2117,22 @@ mod tests {
         let mut reader = QuickReader::create(xml).unwrap();
 
         let event = reader.next_event().unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        let range = reader.subtree_range().unwrap().unwrap();
-        expect_that!(
-            range,
-            matches_pattern!(Range {
-                outer_begin: 3,
-                inner_begin: 20,
-                inner_end: 22,
-                outer_end: 27
-            })
+        verify_eq!(event.event_type, EventType::Start)?;
+        verify_true!(event.has_substrings)?;
+        expect_eq!(
+            (
+                event.subtree_outer_begin,
+                event.subtree_inner_begin,
+                event.subtree_inner_end,
+                event.subtree_outer_end,
+            ),
+            (3, 20, 22, 27)
         );
-        expect_eq!(&xml[range.outer_begin..range.outer_end], "<é attr='café'>Ω</é>");
-        expect_eq!(&xml[range.inner_begin..range.inner_end], "Ω");
+        expect_eq!(
+            &xml[event.subtree_outer_begin..event.subtree_outer_end],
+            "<é attr='café'>Ω</é>"
+        );
+        expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "Ω");
         Ok(())
     }
 
@@ -1832,24 +2141,24 @@ mod tests {
         let xml = "\u{FEFF}<?xml version='1.0'?><!-- c --> <a/>";
         let mut reader = QuickReader::create(xml).unwrap();
 
-        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Decl)?;
-        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Comment)?;
-        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Text)?;
+        verify_eq!(reader.next_event().unwrap().event_type, EventType::Decl)?;
+        verify_eq!(reader.next_event().unwrap().event_type, EventType::Comment)?;
+        verify_eq!(reader.next_event().unwrap().event_type, EventType::Text)?;
 
         let event = reader.next_event().unwrap();
-        verify_eq!(event.event_type(), EventType::Empty)?;
-        let range = reader.subtree_range().unwrap().unwrap();
-        expect_that!(
-            range,
-            matches_pattern!(Range {
-                outer_begin: 35,
-                inner_begin: 0,
-                inner_end: 0,
-                outer_end: 39
-            })
+        verify_eq!(event.event_type, EventType::Empty)?;
+        verify_true!(event.has_substrings)?;
+        expect_eq!(
+            (
+                event.subtree_outer_begin,
+                event.subtree_inner_begin,
+                event.subtree_inner_end,
+                event.subtree_outer_end,
+            ),
+            (35, 39, 39, 39)
         );
-        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a/>");
-        expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+        expect_eq!(&xml[event.subtree_outer_begin..event.subtree_outer_end], "<a/>");
+        expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "");
         Ok(())
     }
 
@@ -1859,23 +2168,23 @@ mod tests {
         let mut reader = QuickReader::create(xml).unwrap();
 
         let text = reader.next_event().unwrap();
-        verify_eq!(text.event_type(), EventType::Text)?;
+        verify_eq!(text.event_type, EventType::Text)?;
         expect_eq!(text.content().as_slice(), "\u{FEFF}".as_bytes());
 
         let event = reader.next_event().unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        let range = reader.subtree_range().unwrap().unwrap();
-        expect_that!(
-            range,
-            matches_pattern!(Range {
-                outer_begin: 6,
-                inner_begin: 9,
-                inner_end: 10,
-                outer_end: 14
-            })
+        verify_eq!(event.event_type, EventType::Start)?;
+        verify_true!(event.has_substrings)?;
+        expect_eq!(
+            (
+                event.subtree_outer_begin,
+                event.subtree_inner_begin,
+                event.subtree_inner_end,
+                event.subtree_outer_end,
+            ),
+            (6, 9, 10, 14)
         );
-        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a>x</a>");
-        expect_eq!(&xml[range.inner_begin..range.inner_end], "x");
+        expect_eq!(&xml[event.subtree_outer_begin..event.subtree_outer_end], "<a>x</a>");
+        expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "x");
         Ok(())
     }
 
@@ -1889,17 +2198,22 @@ mod tests {
         .unwrap();
 
         let event = reader.next_event().unwrap();
-        verify_eq!(event.event_type(), EventType::Start)?;
-        let range = reader.subtree_range().unwrap().unwrap();
-        expect_that!(
-            range,
-            matches_pattern!(Range { outer_begin: 3, inner_begin: 0, inner_end: 0, outer_end: 7 })
+        verify_eq!(event.event_type, EventType::Start)?;
+        verify_true!(event.has_substrings)?;
+        expect_eq!(
+            (
+                event.subtree_outer_begin,
+                event.subtree_inner_begin,
+                event.subtree_inner_end,
+                event.subtree_outer_end,
+            ),
+            (3, 7, 7, 7)
         );
-        expect_eq!(&xml[range.outer_begin..range.outer_end], "<a/>");
-        expect_eq!(&xml[range.inner_begin..range.inner_end], "");
+        expect_eq!(&xml[event.subtree_outer_begin..event.subtree_outer_end], "<a/>");
+        expect_eq!(&xml[event.subtree_inner_begin..event.subtree_inner_end], "");
 
-        verify_eq!(reader.next_event().unwrap().event_type(), EventType::End)?;
-        verify_eq!(reader.next_event().unwrap().event_type(), EventType::Eof)?;
+        verify_eq!(reader.next_event().unwrap().event_type, EventType::End)?;
+        verify_eq!(reader.next_event().unwrap().event_type, EventType::Eof)?;
         Ok(())
     }
 
@@ -1911,53 +2225,53 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Decl);
+        expect_eq!(event.event_type, EventType::Decl);
         expect_eq!(event.content().as_slice(), b"xml version = '1.0' ".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Start);
+        expect_eq!(event.event_type, EventType::Start);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::CData);
+        expect_eq!(event.event_type, EventType::CData);
         expect_eq!(event.content().as_slice(), b" CDATA section ".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Text);
+        expect_eq!(event.event_type, EventType::Text);
         expect_eq!(event.content().as_slice(), b"text\ntext\nthree".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::PI);
+        expect_eq!(event.event_type, EventType::PI);
         expect_eq!(event.content().as_slice(), b"processing instruction >:-<~ ".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Comment);
+        expect_eq!(event.event_type, EventType::Comment);
         expect_eq!(event.content().as_slice(), b" comment ".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.event_type, EventType::GeneralRef);
         expect_eq!(event.content().as_slice(), b"myentity".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::End);
+        expect_eq!(event.event_type, EventType::End);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Eof);
+        expect_eq!(event.event_type, EventType::Eof);
 
         Ok(())
     }
@@ -1970,31 +2284,31 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Start);
+        expect_eq!(event.event_type, EventType::Start);
         expect_eq!(event.expanded_entity().len(), 0);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.event_type, EventType::GeneralRef);
         expect_eq!(event.expanded_entity(), b"&".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.event_type, EventType::GeneralRef);
         expect_eq!(event.expanded_entity().len(), 0);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.event_type, EventType::GeneralRef);
         expect_eq!(event.expanded_entity(), b"<".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::GeneralRef);
+        expect_eq!(event.event_type, EventType::GeneralRef);
         expect_eq!(event.expanded_entity(), b"<".as_slice());
         Ok(())
     }
@@ -2030,23 +2344,23 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Start);
+        expect_eq!(event.event_type, EventType::Start);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::Comment);
+        expect_eq!(event.event_type, EventType::Comment);
         // However, quick-xml does not care and just tries its best to get the content.
         expect_eq!(event.content().as_slice(), b"--blahblah...".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
-        expect_eq!(event.event_type(), EventType::End);
+        expect_eq!(event.event_type, EventType::End);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
-        expect_eq!(event.unwrap().event_type(), EventType::Eof);
+        expect_eq!(event.unwrap().event_type, EventType::Eof);
         Ok(())
     }
 
@@ -2074,7 +2388,11 @@ mod tests {
     fn test_long_end_tag() -> Result<()> {
         let long_name = "a".repeat(50001);
         let xml = format!("<{long_name}>content</{long_name}>");
-        let mut reader = QuickReader::create(&xml).unwrap();
+        let mut reader = QuickReader::create_with_config(
+            &xml,
+            ReaderConfig { xml_substrings: false, ..Default::default() },
+        )
+        .unwrap();
         let _ = reader.next_event(); // Start <...>
         let _ = reader.next_event(); // Text
         let event = reader.next_event(); // End </...>
@@ -2115,7 +2433,7 @@ mod tests {
             "<yvy r='\u{FEFF}<<'/>",
         ] {
             let mut reader = QuickReader::create(xml).unwrap();
-            let mut event = reader.next_event().unwrap();
+            let event = reader.next_event().unwrap();
             let mut attrs = event.attrs();
             let attr = attrs.next();
             verify_true!(attr.is_some())?;
