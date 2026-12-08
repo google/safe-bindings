@@ -15,11 +15,14 @@ use crate::xml_util::is_valid_ncname;
 use xmlparser::XmlCharExt;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum XmlErrorCode {
+    // Discriminant 0 and #[default] so default-constructed or zero-initialized FFI values fail
+    // closed.
+    #[default]
+    Internal,
     InvalidArgument,
     FailedPrecondition,
-    Internal,
 }
 
 #[repr(C)]
@@ -69,36 +72,34 @@ fn check_name_len(input: &str) -> Result<(), String> {
 /// Quick-xml does not do this by default, to be able to keep referring to the input instead of
 /// copying+modifying the data.
 ///
-/// But we need to have this functionality and do a copy anyway, so we provide this function.
+/// Always returns a freshly owned `Vec<u8>` so C++ callers have uniform per-event buffer ownership
+/// regardless of whether the input contained `\r`.
 fn normalize_line_endings(mut input: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len());
-    while !input.is_empty() {
-        if let Some(rest) = input.strip_prefix(b"\r") {
-            // Consume CR or even CRLF and replace with LF.
-            input = rest.strip_prefix(b"\n").unwrap_or(rest);
-            output.push(b'\n');
-        } else {
-            // Identity on the rest.
-            let scan_len = input.iter().position(|&b| b == b'\r').unwrap_or(input.len());
-            output.extend_from_slice(&input[..scan_len]);
-            input = &input[scan_len..];
-        }
+    while let Some(cr) = input.iter().position(|&b| b == b'\r') {
+        output.extend_from_slice(&input[..cr]);
+        output.push(b'\n');
+        let after_cr = &input[cr + 1..];
+        input = after_cr.strip_prefix(b"\n").unwrap_or(after_cr);
     }
+    output.extend_from_slice(input);
     output
 }
 
 /// Matches the whitespace normalization for attribute values done by libxml2.
 ///
-/// It turns all whitespace into spaces. Interestingly, libxml2 does not seem to collapse those
-/// into a single space, so it's not done here either.
-fn normalize_whitespace(input: &[u8]) -> Vec<u8> {
-    let mut bytes = normalize_line_endings(input);
-    for byte in bytes.iter_mut() {
-        if byte.is_ascii_whitespace() {
-            *byte = b' ';
-        }
+/// Turns CRLF into a single space and every other ASCII whitespace byte into a space in a single
+/// pass without collapsing runs of spaces.
+fn normalize_whitespace(mut input: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len());
+    while let Some(ws) = input.iter().position(|b| b.is_ascii_whitespace() && *b != b' ') {
+        output.extend_from_slice(&input[..ws]);
+        output.push(b' ');
+        let rest = &input[ws + 1..];
+        input = if input[ws] == b'\r' { rest.strip_prefix(b"\n").unwrap_or(rest) } else { rest };
     }
-    bytes
+    output.extend_from_slice(input);
+    output
 }
 
 /// Fast byte-level check matching `source.chars().all(|c| c.is_xml_char())`.
@@ -131,8 +132,7 @@ fn is_all_xml_chars(source: &str) -> bool {
     }
     for (j, &b) in bytes[i..].iter().enumerate() {
         if !is_safe_byte(b)
-            && (b != 0xEF
-                || matches!(bytes.get(i + j + 1..i + j + 3), Some(&[0xBF, 0xBE | 0xBF])))
+            && (b != 0xEF || matches!(bytes.get(i + j + 1..i + j + 3), Some(&[0xBF, 0xBE | 0xBF])))
         {
             return false;
         }
@@ -177,7 +177,36 @@ impl Attribute {
     }
 }
 
-fn expand(entity: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// Stack-allocated UTF-8 expansion of a single built-in or numeric XML entity (at most 4 bytes).
+/// Avoids a per-event heap `Vec<u8>` allocation on `GeneralRef` events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExpandedEntity {
+    bytes: [u8; 4],
+    len: u8,
+}
+
+impl ExpandedEntity {
+    const EMPTY: Self = Self { bytes: [0; 4], len: 0 };
+
+    #[inline]
+    const fn from_byte(b: u8) -> Self {
+        Self { bytes: [b, 0, 0, 0], len: 1 }
+    }
+
+    #[inline]
+    fn from_char(c: char) -> Self {
+        let mut bytes = [0u8; 4];
+        let len = c.encode_utf8(&mut bytes).len() as u8;
+        Self { bytes, len }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
+fn expand(entity: &[u8]) -> Result<ExpandedEntity, &'static str> {
     if entity.is_empty() {
         return Err("Empty entity reference");
     }
@@ -208,16 +237,15 @@ fn expand(entity: &[u8]) -> Result<Vec<u8>, &'static str> {
         if !c.is_xml_char() {
             return Err("Illegal XML character reference");
         }
-        let mut buf = [0u8; 4];
-        Ok(c.encode_utf8(&mut buf).as_bytes().to_vec())
+        Ok(ExpandedEntity::from_char(c))
     } else {
         match entity {
-            b"amp" => Ok(b"&".to_vec()),
-            b"lt" => Ok(b"<".to_vec()),
-            b"gt" => Ok(b">".to_vec()),
-            b"quot" => Ok(b"\"".to_vec()),
-            b"apos" => Ok(b"'".to_vec()),
-            _ => Ok(Vec::new()),
+            b"amp" => Ok(ExpandedEntity::from_byte(b'&')),
+            b"lt" => Ok(ExpandedEntity::from_byte(b'<')),
+            b"gt" => Ok(ExpandedEntity::from_byte(b'>')),
+            b"quot" => Ok(ExpandedEntity::from_byte(b'"')),
+            b"apos" => Ok(ExpandedEntity::from_byte(b'\'')),
+            _ => Ok(ExpandedEntity::EMPTY),
         }
     }
 }
@@ -257,12 +285,13 @@ fn expand_entities_in_attribute_value(
                 Event::GeneralRef(bytes_ref) => {
                     let entity_name = bytes_ref.deref().as_bytes();
                     let expanded = expand(entity_name)?;
-                    if expanded.is_empty() {
+                    let expanded_slice = expanded.as_slice();
+                    if expanded_slice.is_empty() {
                         result.push(b'&');
                         result.extend_from_slice(entity_name);
                         result.push(b';');
                     } else {
-                        result.extend_from_slice(&expanded);
+                        result.extend_from_slice(expanded_slice);
                     }
                 }
                 Event::Eof => break,
@@ -367,7 +396,7 @@ pub struct XmlEvent<'a> {
     pub local_name_valid: bool,
     // Note: An absent prefix is considered valid, but an empty one is invalid.
     pub prefix_valid: bool,
-    pub expanded_entity: Vec<u8>, // Only set for GeneralRef events.
+    expanded_entity: ExpandedEntity, // Only set for GeneralRef events.
 }
 
 /// A dummy-default implementation that should not be used from the Rust side.
@@ -381,12 +410,20 @@ impl<'a> Default for XmlEvent<'a> {
             yield_xmlns_attributes: false,
             local_name_valid: false,
             prefix_valid: false,
-            expanded_entity: Vec::new(),
+            expanded_entity: ExpandedEntity::EMPTY,
         }
     }
 }
 
 impl<'a> XmlEvent<'a> {
+    /// For `GeneralRef` events, returns the expanded UTF-8 bytes (empty for unknown named
+    /// entities or non-`GeneralRef` events).
+    ///
+    /// Borrows inline `[u8; 4]` storage inside `XmlEvent` (unlike heap-backed `Vec<u8>` buffers),
+    /// so C++ callers must copy the bytes before moving `XmlEvent` (e.g., across `crubit::MemSwap`).
+    pub fn expanded_entity(&self) -> &[u8] {
+        self.expanded_entity.as_slice()
+    }
     pub fn event_type(self: &XmlEvent<'a>) -> EventType {
         match &self.event {
             Event::Start(_) => EventType::Start,
@@ -611,9 +648,11 @@ impl<'a> QuickReader<'a> {
     fn collect_ranges(input: &'a str, bom_len: usize) -> Result<Vec<Range>, String> {
         let mut reader = PlainReader::<&'a [u8]>::from_str(input);
 
-        let mut tag_ranges = Vec::<Range>::new();
+        // Pre-size using a bounded heuristic so typical documents avoid repeated Vec growth
+        // while untrusted large inputs cannot trigger huge upfront allocations.
+        let mut tag_ranges = Vec::<Range>::with_capacity((input.len() / 64).min(16_384));
         // Stack of the indices of start tag events.
-        let mut start_tag_idxs = Vec::<usize>::new();
+        let mut start_tag_idxs = Vec::<usize>::with_capacity(32);
 
         let mut start_index = reader.buffer_position() as usize + bom_len;
         let mut start_event_count: usize = 0;
@@ -915,27 +954,33 @@ mod tests {
     use googletest::prelude::*;
 
     #[gtest]
+    fn test_fail_closed_xml_error_code_default() {
+        expect_eq!(XmlErrorCode::default(), XmlErrorCode::Internal);
+    }
+
+    #[gtest]
     fn test_expand() {
-        expect_eq!(expand(b"amp").unwrap(), b"&");
-        expect_eq!(expand(b"lt").unwrap(), b"<");
-        expect_eq!(expand(b"gt").unwrap(), b">");
-        expect_eq!(expand(b"quot").unwrap(), b"\"");
-        expect_eq!(expand(b"apos").unwrap(), b"'");
-        expect_eq!(expand(b"user-defined-entity").unwrap(), b""); // User defined entities are
-                                                                  // ignored.
-        expect_eq!(expand(b"a").unwrap(), b"");
-        expect_eq!(expand(b"#60").unwrap(), b"<");
-        expect_eq!(expand(b"#x3c").unwrap(), b"<");
+        expect_eq!(expand(b"amp").unwrap().as_slice(), b"&");
+        expect_eq!(expand(b"lt").unwrap().as_slice(), b"<");
+        expect_eq!(expand(b"gt").unwrap().as_slice(), b">");
+        expect_eq!(expand(b"quot").unwrap().as_slice(), b"\"");
+        expect_eq!(expand(b"apos").unwrap().as_slice(), b"'");
+        expect_eq!(expand(b"user-defined-entity").unwrap().as_slice(), b""); // User defined
+                                                                             // entities are
+                                                                             // ignored.
+        expect_eq!(expand(b"a").unwrap().as_slice(), b"");
+        expect_eq!(expand(b"#60").unwrap().as_slice(), b"<");
+        expect_eq!(expand(b"#x3c").unwrap().as_slice(), b"<");
         // Legal whitespace characters (#x9, #xA, #xD).
-        expect_eq!(expand(b"#9").unwrap(), b"\t");
-        expect_eq!(expand(b"#x9").unwrap(), b"\t");
-        expect_eq!(expand(b"#10").unwrap(), b"\n");
-        expect_eq!(expand(b"#xa").unwrap(), b"\n");
-        expect_eq!(expand(b"#13").unwrap(), b"\r");
-        expect_eq!(expand(b"#xd").unwrap(), b"\r");
+        expect_eq!(expand(b"#9").unwrap().as_slice(), b"\t");
+        expect_eq!(expand(b"#x9").unwrap().as_slice(), b"\t");
+        expect_eq!(expand(b"#10").unwrap().as_slice(), b"\n");
+        expect_eq!(expand(b"#xa").unwrap().as_slice(), b"\n");
+        expect_eq!(expand(b"#13").unwrap().as_slice(), b"\r");
+        expect_eq!(expand(b"#xd").unwrap().as_slice(), b"\r");
         // high codepoint
-        expect_eq!(expand(b"#129408").unwrap(), "🦀".as_bytes()); // 0x1F980
-        expect_eq!(expand(b"#x1f980").unwrap(), "🦀".as_bytes());
+        expect_eq!(expand(b"#129408").unwrap().as_slice(), "🦀".as_bytes()); // 0x1F980
+        expect_eq!(expand(b"#x1f980").unwrap().as_slice(), "🦀".as_bytes());
 
         // Malformed and out-of-range character references.
         expect_true!(expand(b"#X3c").is_err()); // The 'x' prefix for hex entities must be
@@ -1348,7 +1393,7 @@ mod tests {
         // The `xmlns:-` attribute's local name is invalid, so it is not part of namespace
         // resolution and thus returned among the other attributes.
         expect_eq!(attribute.local_name().as_slice(), b"-".as_slice());
-        expect_that!(attr_iter.next(), pat!(None));
+        expect_true!(attr_iter.next().is_none());
 
         // inner
         let event = match reader.next_event() {
@@ -1433,12 +1478,12 @@ mod tests {
                 Attribute {
                     key: Vec::<u8>::from(key),
                     value: Vec::<u8>::from(value),
-                    local_name_valid: local_name_valid,
-                    prefix_valid: prefix_valid,
+                    local_name_valid,
+                    prefix_valid,
                 }
             );
         }
-        expect_that!(attr_iter.next(), pat!(None));
+        expect_true!(attr_iter.next().is_none());
         Ok(())
     }
 
@@ -1506,12 +1551,12 @@ mod tests {
                 Attribute {
                     key: Vec::<u8>::from(key),
                     value: Vec::<u8>::from(value),
-                    local_name_valid: local_name_valid,
-                    prefix_valid: prefix_valid,
+                    local_name_valid,
+                    prefix_valid,
                 }
             );
         }
-        expect_that!(attr_iter.next(), pat!(None));
+        expect_true!(attr_iter.next().is_none());
 
         // inner
         let event = reader.next_event();
@@ -1926,31 +1971,31 @@ mod tests {
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
         expect_eq!(event.event_type(), EventType::Start);
-        expect_eq!(event.expanded_entity.len(), 0);
+        expect_eq!(event.expanded_entity().len(), 0);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
         expect_eq!(event.event_type(), EventType::GeneralRef);
-        expect_eq!(event.expanded_entity.as_slice(), b"&".as_slice());
+        expect_eq!(event.expanded_entity(), b"&".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
         expect_eq!(event.event_type(), EventType::GeneralRef);
-        expect_eq!(event.expanded_entity.len(), 0);
+        expect_eq!(event.expanded_entity().len(), 0);
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
         expect_eq!(event.event_type(), EventType::GeneralRef);
-        expect_eq!(event.expanded_entity.as_slice(), b"<".as_slice());
+        expect_eq!(event.expanded_entity(), b"<".as_slice());
 
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
         expect_eq!(event.event_type(), EventType::GeneralRef);
-        expect_eq!(event.expanded_entity.as_slice(), b"<".as_slice());
+        expect_eq!(event.expanded_entity(), b"<".as_slice());
         Ok(())
     }
 

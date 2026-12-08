@@ -20,6 +20,7 @@
 #include "absl/strings/string_view.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
+#include "support/rs_std/slice_ref.h"
 #include "support/rs_std/str_ref.h"
 #include "support/rs_std/vec.h"
 #include "crubit/rust.h"
@@ -29,6 +30,17 @@ namespace security::xml {
 namespace {
 
 using ::security::crubit_helpers::StringViewFromVecU8;
+
+// Converts a Crubit byte slice to a `string_view`, returning a null-backed
+// empty `string_view` when empty to match STL and Crubit conventions.
+absl::string_view StringViewFromSlice(
+    rs_std::SliceRef<const uint8_t> slice ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  if (slice.empty()) {
+    return absl::string_view();
+  }
+  return absl::string_view(reinterpret_cast<const char*>(slice.data()),
+                           slice.size());
+}
 
 rs_std::Vec<uint8_t>& ReturnCached(
     std::optional<rs_std::Vec<uint8_t>>& cache,
@@ -161,6 +173,9 @@ std::optional<absl::string_view> QuickReader::Name::NamespacePrefix() &
 
 absl::StatusOr<absl::string_view> QuickReader::Name::ResolvedNamespace() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  if (reader_ == nullptr) {
+    return absl::FailedPreconditionError("Moved-from Name.");
+  }
   return ResolveNamespace(
       ReturnCached(qualified_name_, [this]() { return event_.qname(); }),
       resolved_namespace_, [this](const rs_std::Vec<uint8_t>& qualified_name) {
@@ -256,13 +271,9 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
       rust::Attributes attrs = event.attrs();
       bool self_closing =
           event.event_type().tag == rust::EventType::Tag::Empty;
-      auto result =
-          Start{.name = Name(std::move(event), reader_.get()),
-                .attributes = Attributes(std::move(attrs), reader_.get()),
-                .inner_xml = inner_xml,
-                .outer_xml = outer_xml,
-                .self_closing = self_closing};
-      return result;
+      return Start(Name(std::move(event), reader_.get()),
+                   Attributes(std::move(attrs), reader_.get()), inner_xml,
+                   outer_xml, self_closing);
     }
     case rust::EventType::Tag::End:
       return End{.name = Name(std::move(event), reader_.get())};
@@ -279,10 +290,8 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
     case rust::EventType::Tag::DocType:
       return DocType{.data = Data(std::move(event))};
     case rust::EventType::Tag::GeneralRef: {
-      std::string expanded(StringViewFromVecU8(event.expanded_entity));
-      Data data(std::move(event));
-      return GeneralRef{.data = std::move(data),
-                        .expanded = std::move(expanded)};
+      std::string expanded(StringViewFromSlice(event.expanded_entity()));
+      return GeneralRef(Data(std::move(event)), std::move(expanded));
     }
     case rust::EventType::Tag::Eof:
       return Eof{};
@@ -323,6 +332,9 @@ std::optional<absl::string_view> QuickReader::Attribute::NamespacePrefix() &
 
 absl::StatusOr<absl::string_view> QuickReader::Attribute::ResolvedNamespace() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  if (reader_ == nullptr) {
+    return absl::FailedPreconditionError("Moved-from Attribute.");
+  }
   return ResolveNamespace(attribute_.key, resolved_namespace_,
                           [this](const rs_std::Vec<uint8_t>& qualified_key) {
                             return reader_->resolve_attribute(qualified_key);

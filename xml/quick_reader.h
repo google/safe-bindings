@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -178,6 +179,25 @@ class QuickReader {
 
 class QuickReader::Data {
  public:
+  Data(const Data&) = delete;
+  Data& operator=(const Data&) = delete;
+  Data(Data&& other) noexcept
+      : event_(std::move(other.event_)),
+        content_(std::exchange(other.content_, std::nullopt)) {}
+  Data& operator=(Data&& other) noexcept {
+    if (this != &other) {
+      // Reset destination Rust state before moving from `other`: Crubit move
+      // assignment uses `crubit::MemSwap`, which would otherwise swap `*this`'s
+      // old borrows into the moved-from `other` instead of dropping them.
+      content_.reset();
+      event_ = rust::XmlEvent();
+      event_ = std::move(other.event_);
+      content_ = std::exchange(other.content_, std::nullopt);
+    }
+    return *this;
+  }
+  ~Data() = default;
+
   // The returned `string_view` must not outlive `*this`. A safer way to do this
   // would be to return a `std::string`, but that would force an extra copy for
   // every call. There already is a copy made on the Rust side, for other
@@ -206,6 +226,36 @@ class QuickReader::Data {
 
 class QuickReader::Name {
  public:
+  Name(const Name&) = delete;
+  Name& operator=(const Name&) = delete;
+  Name(Name&& other) noexcept
+      : reader_(std::exchange(other.reader_, nullptr)),
+        event_(std::move(other.event_)),
+        qualified_name_(std::exchange(other.qualified_name_, std::nullopt)),
+        local_name_(std::exchange(other.local_name_, std::nullopt)),
+        namespace_prefix_(std::exchange(other.namespace_prefix_, std::nullopt)),
+        resolved_namespace_(
+            std::exchange(other.resolved_namespace_, std::nullopt)) {}
+  Name& operator=(Name&& other) noexcept {
+    if (this != &other) {
+      // Drop destination Rust state before moving (see `Data::operator=`).
+      qualified_name_.reset();
+      local_name_.reset();
+      namespace_prefix_.reset();
+      resolved_namespace_.reset();
+      event_ = rust::XmlEvent();
+      reader_ = std::exchange(other.reader_, nullptr);
+      event_ = std::move(other.event_);
+      qualified_name_ = std::exchange(other.qualified_name_, std::nullopt);
+      local_name_ = std::exchange(other.local_name_, std::nullopt);
+      namespace_prefix_ = std::exchange(other.namespace_prefix_, std::nullopt);
+      resolved_namespace_ =
+          std::exchange(other.resolved_namespace_, std::nullopt);
+    }
+    return *this;
+  }
+  ~Name() = default;
+
   // The returned `string_view`s must not outlive `*this`. A safer way to do
   // this would be to return a `std::string`, but that would force an extra copy
   // for every call. Even if there were just one call, there would be two
@@ -255,6 +305,33 @@ class QuickReader::Name {
 
 class QuickReader::Attribute {
  public:
+  Attribute(const Attribute&) = delete;
+  Attribute& operator=(const Attribute&) = delete;
+  Attribute(Attribute&& other) noexcept
+      : reader_(std::exchange(other.reader_, nullptr)),
+        attribute_(std::move(other.attribute_)),
+        local_name_(std::exchange(other.local_name_, std::nullopt)),
+        namespace_prefix_(std::exchange(other.namespace_prefix_, std::nullopt)),
+        resolved_namespace_(
+            std::exchange(other.resolved_namespace_, std::nullopt)) {}
+  Attribute& operator=(Attribute&& other) noexcept {
+    if (this != &other) {
+      // Drop destination Rust state before moving (see `Data::operator=`).
+      local_name_.reset();
+      namespace_prefix_.reset();
+      resolved_namespace_.reset();
+      attribute_ = rust::Attribute();
+      reader_ = std::exchange(other.reader_, nullptr);
+      attribute_ = std::move(other.attribute_);
+      local_name_ = std::exchange(other.local_name_, std::nullopt);
+      namespace_prefix_ = std::exchange(other.namespace_prefix_, std::nullopt);
+      resolved_namespace_ =
+          std::exchange(other.resolved_namespace_, std::nullopt);
+    }
+    return *this;
+  }
+  ~Attribute() = default;
+
   // WARNING: The returned string_views from Attribute methods are NOT
   // null-terminated. Do NOT pass `.data()` to C-style APIs expecting
   // null-terminated strings.
@@ -303,6 +380,22 @@ class QuickReader::Attribute {
 
 class QuickReader::Attributes {
  public:
+  Attributes(const Attributes&) = delete;
+  Attributes& operator=(const Attributes&) = delete;
+  Attributes(Attributes&& other) noexcept
+      : reader_(std::exchange(other.reader_, nullptr)),
+        attributes_(std::move(other.attributes_)) {}
+  Attributes& operator=(Attributes&& other) noexcept {
+    if (this != &other) {
+      // Drop destination Rust state before moving (see `Data::operator=`).
+      attributes_ = rust::Attributes();
+      reader_ = std::exchange(other.reader_, nullptr);
+      attributes_ = std::move(other.attributes_);
+    }
+    return *this;
+  }
+  ~Attributes() = default;
+
   // Returns the next attribute of the current start-tag, or std::nullopt once
   // the attribute list is exhausted.
   //
@@ -342,6 +435,34 @@ class QuickReader::Attributes {
 };
 
 struct QuickReader::Start {
+  Start(QuickReader::Name name, QuickReader::Attributes attributes,
+        std::optional<absl::string_view> inner_xml,
+        std::optional<absl::string_view> outer_xml, bool self_closing)
+      : name(std::move(name)),
+        attributes(std::move(attributes)),
+        inner_xml(inner_xml),
+        outer_xml(outer_xml),
+        self_closing(self_closing) {}
+  Start(const Start&) = delete;
+  Start& operator=(const Start&) = delete;
+  Start(Start&& other) noexcept
+      : name(std::move(other.name)),
+        attributes(std::move(other.attributes)),
+        inner_xml(std::exchange(other.inner_xml, std::nullopt)),
+        outer_xml(std::exchange(other.outer_xml, std::nullopt)),
+        self_closing(std::exchange(other.self_closing, false)) {}
+  Start& operator=(Start&& other) noexcept {
+    if (this != &other) {
+      name = std::move(other.name);
+      attributes = std::move(other.attributes);
+      inner_xml = std::exchange(other.inner_xml, std::nullopt);
+      outer_xml = std::exchange(other.outer_xml, std::nullopt);
+      self_closing = std::exchange(other.self_closing, false);
+    }
+    return *this;
+  }
+  ~Start() = default;
+
   QuickReader::Name name;
   QuickReader::Attributes attributes;
   // The substring of the input XML that is the subtree of the tag, excluding
@@ -395,6 +516,22 @@ struct QuickReader::DocType {
 // character references cause NextEvent() to return an error instead of a
 // GeneralRef.
 struct QuickReader::GeneralRef {
+  GeneralRef(QuickReader::Data data, std::string expanded)
+      : data(std::move(data)), expanded(std::move(expanded)) {}
+  GeneralRef(const GeneralRef&) = delete;
+  GeneralRef& operator=(const GeneralRef&) = delete;
+  GeneralRef(GeneralRef&& other) noexcept
+      : data(std::move(other.data)),
+        expanded(std::exchange(other.expanded, std::string())) {}
+  GeneralRef& operator=(GeneralRef&& other) noexcept {
+    if (this != &other) {
+      data = std::move(other.data);
+      expanded = std::exchange(other.expanded, std::string());
+    }
+    return *this;
+  }
+  ~GeneralRef() = default;
+
   QuickReader::Data data;
   // The string expanded from the entity reference (e.g. "<"). Works also for
   // numeric entities ("&#...;"), but is empty for user-defined named entities,
@@ -411,6 +548,37 @@ std::optional<std::string> GetXmlEncoding(absl::string_view xml);
 // associated portions of the XML document. Those copies are cached, which is
 // why `event` needs to be a mutable reference.
 std::string DescribeEvent(QuickReader::Event& event);
+
+static_assert(!std::is_copy_constructible_v<QuickReader> &&
+              !std::is_copy_assignable_v<QuickReader>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Event> &&
+              !std::is_copy_assignable_v<QuickReader::Event>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Data> &&
+              !std::is_copy_assignable_v<QuickReader::Data>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Name> &&
+              !std::is_copy_assignable_v<QuickReader::Name>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Attribute> &&
+              !std::is_copy_assignable_v<QuickReader::Attribute>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Attributes> &&
+              !std::is_copy_assignable_v<QuickReader::Attributes>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Start> &&
+              !std::is_copy_assignable_v<QuickReader::Start>);
+static_assert(!std::is_copy_constructible_v<QuickReader::End> &&
+              !std::is_copy_assignable_v<QuickReader::End>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Text> &&
+              !std::is_copy_assignable_v<QuickReader::Text>);
+static_assert(!std::is_copy_constructible_v<QuickReader::CData> &&
+              !std::is_copy_assignable_v<QuickReader::CData>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Comment> &&
+              !std::is_copy_assignable_v<QuickReader::Comment>);
+static_assert(!std::is_copy_constructible_v<QuickReader::Decl> &&
+              !std::is_copy_assignable_v<QuickReader::Decl>);
+static_assert(!std::is_copy_constructible_v<QuickReader::PI> &&
+              !std::is_copy_assignable_v<QuickReader::PI>);
+static_assert(!std::is_copy_constructible_v<QuickReader::DocType> &&
+              !std::is_copy_assignable_v<QuickReader::DocType>);
+static_assert(!std::is_copy_constructible_v<QuickReader::GeneralRef> &&
+              !std::is_copy_assignable_v<QuickReader::GeneralRef>);
 
 }  // namespace security::xml
 

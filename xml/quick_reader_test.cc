@@ -1707,5 +1707,178 @@ TEST(QuickReaderTest, CreateOwningRejectsInvalidUtf8AndIllegalChars) {
       StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+template <typename T>
+constexpr bool kIsMoveOnlyNothrow =
+    !std::is_copy_constructible_v<T> && !std::is_copy_assignable_v<T> &&
+    std::is_nothrow_move_constructible_v<T> &&
+    std::is_nothrow_move_assignable_v<T>;
+
+static_assert(kIsMoveOnlyNothrow<QuickReader>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Data>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Name>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Attribute>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Attributes>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Start>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::End>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Text>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::CData>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Comment>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::Decl>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::PI>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::DocType>);
+static_assert(kIsMoveOnlyNothrow<QuickReader::GeneralRef>);
+
+// Verifies that move-assigning into an engaged handle immediately releases the
+// destination's prior Rust state rather than swapping it into the moved-from
+// source (which could outlive the destination's owning QuickReader).
+TEST(QuickReaderTest,
+     EngagedMoveAssignmentReleasesDestinationBorrowsBeforeSourceDestruction) {
+  absl::StatusOr<QuickReader> outer_reader_or =
+      QuickReader::CreateOwning("<outer k='v'>outer_body&gt;</outer>");
+  ASSERT_THAT(outer_reader_or, IsOk());
+  QuickReader outer_reader = *std::move(outer_reader_or);
+  absl::StatusOr<QuickReader::Event> outer_ev = outer_reader.NextEvent();
+  ASSERT_THAT(outer_ev, IsOk());
+  auto outer_start = std::move(std::get<QuickReader::Start>(*outer_ev));
+  absl::StatusOr<std::optional<QuickReader::Attribute>> outer_attr =
+      outer_start.attributes.NextAttribute();
+  ASSERT_THAT(outer_attr, IsOk());
+  ASSERT_TRUE(outer_attr->has_value());
+  absl::StatusOr<QuickReader::Event> outer_text_ev = outer_reader.NextEvent();
+  ASSERT_THAT(outer_text_ev, IsOk());
+  auto outer_text = std::move(std::get<QuickReader::Text>(*outer_text_ev));
+  absl::StatusOr<QuickReader::Event> outer_ref_ev = outer_reader.NextEvent();
+  ASSERT_THAT(outer_ref_ev, IsOk());
+  auto outer_ref = std::move(std::get<QuickReader::GeneralRef>(*outer_ref_ev));
+
+  {
+    absl::StatusOr<QuickReader> inner_reader_or =
+        QuickReader::CreateOwning("<inner a='1' b='2'>inner_body&lt;</inner>");
+    ASSERT_THAT(inner_reader_or, IsOk());
+    QuickReader inner_reader = *std::move(inner_reader_or);
+    absl::StatusOr<QuickReader::Event> inner_ev = inner_reader.NextEvent();
+    ASSERT_THAT(inner_ev, IsOk());
+    auto inner_start = std::move(std::get<QuickReader::Start>(*inner_ev));
+    absl::StatusOr<std::optional<QuickReader::Attribute>> inner_attr =
+        inner_start.attributes.NextAttribute();
+    ASSERT_THAT(inner_attr, IsOk());
+    ASSERT_TRUE(inner_attr->has_value());
+    EXPECT_EQ(inner_start.name.LocalName(), "inner");
+    EXPECT_EQ((*inner_attr)->Value(), "1");
+    absl::StatusOr<QuickReader::Event> inner_text_ev = inner_reader.NextEvent();
+    ASSERT_THAT(inner_text_ev, IsOk());
+    auto inner_text = std::move(std::get<QuickReader::Text>(*inner_text_ev));
+    EXPECT_EQ(inner_text.data.Content(), "inner_body");
+    absl::StatusOr<QuickReader::Event> inner_ref_ev = inner_reader.NextEvent();
+    ASSERT_THAT(inner_ref_ev, IsOk());
+    auto inner_ref =
+        std::move(std::get<QuickReader::GeneralRef>(*inner_ref_ev));
+    EXPECT_EQ(inner_ref.expanded, "<");
+
+    // Overwrite inner handles with outer handles before `inner_reader` dies;
+    // `outer_*` moved-from shells stay alive outside this scope.
+    inner_start = std::move(outer_start);
+    **inner_attr = std::move(**outer_attr);
+    inner_text = std::move(outer_text);
+    inner_ref = std::move(outer_ref);
+
+    EXPECT_EQ(inner_start.name.LocalName(), "outer");
+    EXPECT_EQ((*inner_attr)->Value(), "v");
+    EXPECT_EQ(inner_text.data.Content(), "outer_body");
+    EXPECT_EQ(inner_ref.data.Content(), "gt");
+    EXPECT_EQ(inner_ref.expanded, ">");
+
+    // Deterministically verify that moved-from shells were reset rather than
+    // receiving `<inner>`'s prior borrows (including the unconsumed `b='2'`
+    // attribute) via `crubit::MemSwap`.
+    EXPECT_TRUE(outer_start.name.LocalName().empty());
+    EXPECT_THAT(outer_start.name.ResolvedNamespace(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_EQ(outer_start.inner_xml, std::nullopt);
+    EXPECT_EQ(outer_start.outer_xml, std::nullopt);
+    absl::StatusOr<std::optional<QuickReader::Attribute>> moved_from_attr =
+        outer_start.attributes.NextAttribute();
+    ASSERT_THAT(moved_from_attr, IsOk());
+    EXPECT_FALSE(moved_from_attr->has_value());
+    EXPECT_TRUE((*outer_attr)->Value().empty());
+    EXPECT_THAT((*outer_attr)->ResolvedNamespace(),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    EXPECT_TRUE(outer_text.data.Content().empty());
+    EXPECT_TRUE(outer_ref.data.Content().empty());
+    EXPECT_TRUE(outer_ref.expanded.empty());
+  }
+}
+
+TEST(QuickReaderTest, SelfMoveAssignmentPreservesHandlesAndReader) {
+  // >32-byte XML ensures non-SSO heap allocation under CreateOwning.
+  absl::StatusOr<QuickReader> reader_or = QuickReader::CreateOwning(
+      "<p:root xmlns:p='https://example.com/ns' p:attr='value'>"
+      "body_text&#x1F600;</p:root>");
+  ASSERT_THAT(reader_or, IsOk());
+  QuickReader reader = *std::move(reader_or);
+  QuickReader& reader_self = reader;
+  reader = std::move(reader_self);
+
+  absl::StatusOr<QuickReader::Event> ev1 = reader.NextEvent();
+  ASSERT_THAT(ev1, IsOk());
+  QuickReader::Start start = std::move(std::get<QuickReader::Start>(*ev1));
+  QuickReader::Start& start_self = start;
+  start = std::move(start_self);
+
+  QuickReader::Name& name_self = start.name;
+  start.name = std::move(name_self);
+  EXPECT_EQ(start.name.QualifiedName(), "p:root");
+  EXPECT_EQ(start.name.LocalName(), "root");
+  EXPECT_EQ(start.name.NamespacePrefix(), "p");
+  absl::StatusOr<absl::string_view> root_ns = start.name.ResolvedNamespace();
+  ASSERT_THAT(root_ns, IsOk());
+  EXPECT_EQ(*root_ns, "https://example.com/ns");
+  ASSERT_TRUE(start.inner_xml.has_value());
+  EXPECT_EQ(*start.inner_xml, "body_text&#x1F600;");
+
+  QuickReader::Attributes& attrs_self = start.attributes;
+  start.attributes = std::move(attrs_self);
+  absl::StatusOr<std::optional<QuickReader::Attribute>> attr_or =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(attr_or, IsOk());
+  ASSERT_TRUE(attr_or->has_value());
+  QuickReader::Attribute& attr_self = **attr_or;
+  **attr_or = std::move(attr_self);
+  EXPECT_EQ((*attr_or)->QualifiedName(), "p:attr");
+  EXPECT_EQ((*attr_or)->LocalName(), "attr");
+  EXPECT_EQ((*attr_or)->NamespacePrefix(), "p");
+  EXPECT_EQ((*attr_or)->Value(), "value");
+  absl::StatusOr<absl::string_view> attr_ns = (*attr_or)->ResolvedNamespace();
+  ASSERT_THAT(attr_ns, IsOk());
+  EXPECT_EQ(*attr_ns, "https://example.com/ns");
+
+  absl::StatusOr<QuickReader::Event> ev2 = reader.NextEvent();
+  ASSERT_THAT(ev2, IsOk());
+  QuickReader::Text text = std::move(std::get<QuickReader::Text>(*ev2));
+  QuickReader::Data& data_self = text.data;
+  text.data = std::move(data_self);
+  QuickReader::Text& text_self = text;
+  text = std::move(text_self);
+  EXPECT_EQ(text.data.Content(), "body_text");
+  text.data = std::move(data_self);
+  EXPECT_EQ(text.data.Content(), "body_text");
+
+  absl::StatusOr<QuickReader::Event> ev3 = reader.NextEvent();
+  ASSERT_THAT(ev3, IsOk());
+  QuickReader::GeneralRef gen_ref =
+      std::move(std::get<QuickReader::GeneralRef>(*ev3));
+  QuickReader::GeneralRef& gen_ref_self = gen_ref;
+  gen_ref = std::move(gen_ref_self);
+  EXPECT_EQ(gen_ref.data.Content(), "#x1F600");
+  EXPECT_EQ(gen_ref.expanded, "\xF0\x9F\x98\x80");
+
+  absl::StatusOr<QuickReader::Event> ev4 = reader.NextEvent();
+  ASSERT_THAT(ev4, IsOk());
+  QuickReader::End end = std::move(std::get<QuickReader::End>(*ev4));
+  QuickReader::End& end_self = end;
+  end = std::move(end_self);
+  EXPECT_EQ(end.name.QualifiedName(), "p:root");
+}
+
 }  // namespace
 }  // namespace security::xml
