@@ -86,20 +86,18 @@ fn normalize_line_endings(mut input: &[u8]) -> Vec<u8> {
     output
 }
 
-/// Matches the whitespace normalization for attribute values done by libxml2.
+/// Appends `input` to `out` with libxml2-compatible attribute whitespace normalization.
 ///
 /// Turns CRLF into a single space and every other ASCII whitespace byte into a space in a single
 /// pass without collapsing runs of spaces.
-fn normalize_whitespace(mut input: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(input.len());
+fn append_normalized_whitespace(out: &mut Vec<u8>, mut input: &[u8]) {
     while let Some(ws) = input.iter().position(|b| b.is_ascii_whitespace() && *b != b' ') {
-        output.extend_from_slice(&input[..ws]);
-        output.push(b' ');
+        out.extend_from_slice(&input[..ws]);
+        out.push(b' ');
         let rest = &input[ws + 1..];
         input = if input[ws] == b'\r' { rest.strip_prefix(b"\n").unwrap_or(rest) } else { rest };
     }
-    output.extend_from_slice(input);
-    output
+    out.extend_from_slice(input);
 }
 
 /// Fast byte-level check matching `source.chars().all(|c| c.is_xml_char())`.
@@ -140,19 +138,54 @@ fn is_all_xml_chars(source: &str) -> bool {
     true
 }
 
-/// Computes (local name is valid, prefix is valid) for a given `QName`.
-fn compute_validity(name: &QName) -> (bool, bool) {
-    (
-        is_valid_ncname(name.local_name().into_inner()),
-        // A None prefix is considered valid.
-        name.prefix().is_none_or(|pref| is_valid_ncname(pref.into_inner())),
-    )
+/// Single-pass decomposition and XML `NCName` validation of a qualified name.
+#[derive(Clone, Copy, Debug)]
+struct DecomposedQName<'a> {
+    key: &'a [u8],
+    local_name: &'a [u8],
+    prefix: Option<&'a [u8]>,
+    local_name_valid: bool,
+    prefix_valid: bool,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[inline]
+fn decompose_and_validate<'a>(name: QName<'a>) -> DecomposedQName<'a> {
+    let key = name.into_inner().as_bytes();
+    let (local, prefix) = name.decompose();
+    let local_str = local.into_inner();
+    let local_name_valid = is_valid_ncname(local_str);
+    match prefix {
+        Some(pref) => {
+            let pref_str = pref.into_inner();
+            DecomposedQName {
+                key,
+                local_name: local_str.as_bytes(),
+                prefix: Some(pref_str.as_bytes()),
+                local_name_valid,
+                prefix_valid: is_valid_ncname(pref_str),
+            }
+        }
+        // An absent prefix is valid, whereas an empty prefix (`:foo`) has `prefix = Some(b"")`
+        // and `is_valid_ncname("") == false`.
+        None => DecomposedQName {
+            key,
+            local_name: local_str.as_bytes(),
+            prefix: None,
+            local_name_valid,
+            prefix_valid: true,
+        },
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Attribute {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
+    // Packs `[key | normalized_value]` into a single owned buffer so `key()`, `local_name()`,
+    // `namespace_prefix()`, and `value()` borrow directly from `*self` with stable heap addresses
+    // across moves and without re-parsing UTF-8 across FFI.
+    buf: Vec<u8>,
+    key_len: usize,
+    prefix_len: usize,
+    has_prefix: bool,
     // Captures whether the namespace and local name are valid XML Names.
     pub local_name_valid: bool,
     // Note: An absent prefix is considered valid, but an empty one is invalid.
@@ -160,20 +193,60 @@ pub struct Attribute {
 }
 
 impl Attribute {
-    /// Returns the local name portion of the attribute's key.
-    pub fn local_name(&self) -> Vec<u8> {
-        // Keys produced by the parser are always valid UTF-8 (quick-xml validates them).
-        let Ok(key) = str::from_utf8(&self.key) else {
-            return self.key.clone();
+    fn from_parts(expanded_value: &[u8], decomposed: DecomposedQName<'_>) -> Self {
+        let key = decomposed.key;
+        let (has_prefix, prefix_len) = match decomposed.prefix {
+            Some(prefix) => (true, prefix.len()),
+            None => (false, 0),
         };
-        QName(key).local_name().into_inner().into()
+        debug_assert!(!has_prefix || (prefix_len < key.len() && key[prefix_len] == b':'));
+        let mut buf = Vec::with_capacity(key.len() + expanded_value.len());
+        buf.extend_from_slice(key);
+        // https://www.w3.org/TR/xml/#AVNormalize says to expand entities before normalizing
+        // whitespace.
+        append_normalized_whitespace(&mut buf, expanded_value);
+        Self {
+            buf,
+            key_len: key.len(),
+            prefix_len,
+            has_prefix,
+            local_name_valid: decomposed.local_name_valid,
+            prefix_valid: decomposed.prefix_valid,
+        }
     }
 
-    /// Returns the namespace prefix of the attribute's key.
-    pub fn namespace_prefix(&self) -> Option<Vec<u8>> {
-        // Keys produced by the parser are always valid UTF-8 (quick-xml validates them).
-        let key = str::from_utf8(&self.key).ok()?;
-        QName(key).prefix().map(|prefix| prefix.into_inner().into())
+    /// Returns the attribute's qualified key bytes.
+    pub fn key(&self) -> &[u8] {
+        debug_assert!(self.key_len <= self.buf.len());
+        self.buf.get(..self.key_len).unwrap_or(b"")
+    }
+
+    /// Returns the local name portion of the attribute's key as a slice into `self.key()`.
+    pub fn local_name(&self) -> &[u8] {
+        let key = self.key();
+        if self.has_prefix {
+            debug_assert!(self.prefix_len < key.len() && key[self.prefix_len] == b':');
+            self.prefix_len.checked_add(1).and_then(|start| key.get(start..)).unwrap_or(key)
+        } else {
+            key
+        }
+    }
+
+    /// Returns the namespace prefix bytes of `self.key()`, or `None` if unprefixed.
+    pub fn namespace_prefix(&self) -> Option<&[u8]> {
+        if self.has_prefix {
+            let key = self.key();
+            debug_assert!(self.prefix_len < key.len() && key[self.prefix_len] == b':');
+            Some(key.get(..self.prefix_len).unwrap_or(b""))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the normalized attribute value bytes.
+    pub fn value(&self) -> &[u8] {
+        debug_assert!(self.key_len <= self.buf.len());
+        self.buf.get(self.key_len..).unwrap_or(b"")
     }
 }
 
@@ -335,27 +408,23 @@ impl<'a> Iterator for Attributes<'a> {
                         Ok(expanded) => expanded,
                         Err(err) => return Some(Err(err.into())),
                     };
-                    let (local_name_valid, prefix_valid) = compute_validity(&attr.key);
-                    if local_name_valid && self.resolving_namespaces && !self.yield_xmlns_attributes
+                    let decomposed = decompose_and_validate(attr.key);
+                    if decomposed.local_name_valid
+                        && self.resolving_namespaces
+                        && !self.yield_xmlns_attributes
                     {
-                        let (local, prefix) = attr.key.decompose();
-                        if match prefix {
-                            Some(p) => p.as_ref() == "xmlns",
-                            None => local.as_ref() == "xmlns",
-                        } {
+                        let is_xmlns = match decomposed.prefix {
+                            Some(prefix) => prefix == b"xmlns",
+                            None => decomposed.local_name == b"xmlns",
+                        };
+                        if is_xmlns {
                             // `xmlns` are not usual attributes, and the parser already
                             // transformed that information into namespace resolution. Let's
                             // match what libxml2 was doing and not return these attributes.
                             continue;
                         }
                     }
-                    return Some(Ok(Attribute {
-                        key: attr.key.into_inner().into(),
-                        // https://www.w3.org/TR/xml/#AVNormalize says to expand entities before normalizing whitespace.
-                        value: normalize_whitespace(&expanded),
-                        local_name_valid,
-                        prefix_valid,
-                    }));
+                    return Some(Ok(Attribute::from_parts(&expanded, decomposed)));
                 }
                 Err(err) => return Some(Err(err.to_string().into())),
             }
@@ -783,7 +852,9 @@ impl<'a> QuickReader<'a> {
                             self.last_error_position = begin;
                             return Err(XmlError::invalid_argument(e));
                         }
-                        (result.local_name_valid, result.prefix_valid) = compute_validity(&name);
+                        let decomposed = decompose_and_validate(name);
+                        result.local_name_valid = decomposed.local_name_valid;
+                        result.prefix_valid = decomposed.prefix_valid;
                     }
                     Event::End(bytes_end) => {
                         let name = bytes_end.name();
@@ -791,7 +862,9 @@ impl<'a> QuickReader<'a> {
                             self.last_error_position = begin;
                             return Err(XmlError::invalid_argument(e));
                         }
-                        (result.local_name_valid, result.prefix_valid) = compute_validity(&name);
+                        let decomposed = decompose_and_validate(name);
+                        result.local_name_valid = decomposed.local_name_valid;
+                        result.prefix_valid = decomposed.prefix_valid;
                     }
                     Event::GeneralRef(bytes_ref) => match expand(bytes_ref.deref().as_bytes()) {
                         Ok(expanded) => result.expanded_entity = expanded,
@@ -953,6 +1026,29 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
 
+    fn expected_attribute(
+        key: &[u8],
+        value: &[u8],
+        local_name_valid: bool,
+        prefix_valid: bool,
+    ) -> Attribute {
+        let (has_prefix, prefix_len) = match key.iter().position(|&b| b == b':') {
+            Some(pos) => (true, pos),
+            None => (false, 0),
+        };
+        let mut buf = Vec::with_capacity(key.len() + value.len());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(value);
+        Attribute {
+            buf,
+            key_len: key.len(),
+            prefix_len,
+            has_prefix,
+            local_name_valid,
+            prefix_valid,
+        }
+    }
+
     #[gtest]
     fn test_fail_closed_xml_error_code_default() {
         expect_eq!(XmlErrorCode::default(), XmlErrorCode::Internal);
@@ -1021,7 +1117,7 @@ mod tests {
             verify_true!(opt_attribute.is_some())?;
             let attribute = opt_attribute.unwrap();
             verify_true!(attribute.is_ok())?;
-            expect_eq!(attribute.unwrap().value.as_slice(), value.as_bytes());
+            expect_eq!(attribute.unwrap().value(), value.as_bytes());
         }
         verify_true!(attrs.next().is_none())?;
         Ok(())
@@ -1109,10 +1205,10 @@ mod tests {
             match prefix {
                 None => expect_false!(attribute.namespace_prefix().is_some()),
                 Some(prefix) => {
-                    expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes())
+                    expect_eq!(attribute.namespace_prefix().unwrap(), prefix.as_bytes())
                 }
             }
-            expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+            expect_eq!(attribute.local_name(), local.as_bytes());
             expect_true!(attribute.local_name_valid);
             expect_true!(attribute.prefix_valid);
         }
@@ -1146,10 +1242,10 @@ mod tests {
             match prefix {
                 None => verify_false!(attribute.namespace_prefix().is_some())?,
                 Some(prefix) => {
-                    expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes())
+                    expect_eq!(attribute.namespace_prefix().unwrap(), prefix.as_bytes())
                 }
             }
-            expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+            expect_eq!(attribute.local_name(), local.as_bytes());
             expect_false!(attribute.local_name_valid);
             expect_eq!(attribute.prefix_valid, true);
         }
@@ -1176,8 +1272,8 @@ mod tests {
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
         verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), prefix.as_bytes());
-        expect_eq!(attribute.local_name().as_slice(), local.as_bytes());
+        expect_eq!(attribute.namespace_prefix().unwrap(), prefix.as_bytes());
+        expect_eq!(attribute.local_name(), local.as_bytes());
         expect_false!(attribute.local_name_valid);
         expect_eq!(attribute.prefix_valid, false);
         verify_true!(attrs.next().is_none())?;
@@ -1269,15 +1365,7 @@ mod tests {
         verify_true!(opt_attribute.is_some())?;
         let attribute = opt_attribute.unwrap();
         verify_true!(attribute.is_ok())?;
-        expect_eq!(
-            attribute.unwrap(),
-            Attribute {
-                key: Vec::<u8>::from(b"b".as_slice()),
-                value: Vec::<u8>::from(b"c".as_slice()),
-                local_name_valid: true,
-                prefix_valid: true,
-            }
-        );
+        expect_eq!(attribute.unwrap(), expected_attribute(b"b", b"c", true, true));
         let opt_attribute = attrs.next();
         expect_true!(opt_attribute.is_none());
 
@@ -1331,8 +1419,8 @@ mod tests {
             let attribute = opt_attribute.unwrap();
             verify_true!(attribute.is_ok())?;
             let attribute = attribute.unwrap();
-            expect_eq!(attribute.key.as_slice(), expected_key.as_bytes());
-            expect_eq!(attribute.value.as_slice(), expected_value.as_bytes());
+            expect_eq!(attribute.key(), expected_key.as_bytes());
+            expect_eq!(attribute.value(), expected_value.as_bytes());
         }
 
         let opt_attribute = attrs.next();
@@ -1373,10 +1461,10 @@ mod tests {
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
-        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
+        expect_eq!(attribute.local_name(), b"b".as_slice());
         verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
-        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        expect_eq!(attribute.namespace_prefix().unwrap(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(attribute.key());
         verify_true!(resolved_attr.is_ok())?;
         let resolved_attr = resolved_attr.unwrap();
         expect_eq!(
@@ -1386,13 +1474,13 @@ mod tests {
                 local_name: Vec::<u8>::from(b"b".as_slice()),
             }
         );
-        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        expect_eq!(attribute.value(), b"c".as_slice());
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
         // The `xmlns:-` attribute's local name is invalid, so it is not part of namespace
         // resolution and thus returned among the other attributes.
-        expect_eq!(attribute.local_name().as_slice(), b"-".as_slice());
+        expect_eq!(attribute.local_name(), b"-".as_slice());
         expect_true!(attr_iter.next().is_none());
 
         // inner
@@ -1457,12 +1545,12 @@ mod tests {
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
-        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
+        expect_eq!(attribute.local_name(), b"b".as_slice());
         verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
-        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        expect_eq!(attribute.namespace_prefix().unwrap(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(attribute.key());
         expect_false!(resolved_attr.is_ok());
-        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        expect_eq!(attribute.value(), b"c".as_slice());
         for (key, value, prefix_valid, local_name_valid) in [
             (b"xmlns:some".as_slice(), b"http://some.org".as_slice(), true, true),
             (b"xmlns:other", b"http://other.com", true, true),
@@ -1475,12 +1563,7 @@ mod tests {
             verify_true!(attribute.is_ok())?;
             expect_eq!(
                 attribute.unwrap(),
-                Attribute {
-                    key: Vec::<u8>::from(key),
-                    value: Vec::<u8>::from(value),
-                    local_name_valid,
-                    prefix_valid,
-                }
+                expected_attribute(key, value, local_name_valid, prefix_valid)
             );
         }
         expect_true!(attr_iter.next().is_none());
@@ -1522,10 +1605,10 @@ mod tests {
         let Some(attribute) = attr_iter.next() else { return fail!("No attributes found.") };
         verify_true!(attribute.is_ok())?;
         let attribute = attribute.unwrap();
-        expect_eq!(attribute.local_name().as_slice(), b"b".as_slice());
+        expect_eq!(attribute.local_name(), b"b".as_slice());
         verify_true!(attribute.namespace_prefix().is_some())?;
-        expect_eq!(attribute.namespace_prefix().unwrap().as_slice(), b"other".as_slice());
-        let resolved_attr = reader.resolve_attribute(&attribute.key);
+        expect_eq!(attribute.namespace_prefix().unwrap(), b"other".as_slice());
+        let resolved_attr = reader.resolve_attribute(attribute.key());
         verify_true!(resolved_attr.is_ok())?;
         let resolved_attr = resolved_attr.unwrap();
         expect_eq!(
@@ -1535,7 +1618,7 @@ mod tests {
                 local_name: Vec::<u8>::from(b"b".as_slice()),
             }
         );
-        expect_eq!(attribute.value.as_slice(), b"c".as_slice());
+        expect_eq!(attribute.value(), b"c".as_slice());
         for (key, value, prefix_valid, local_name_valid) in [
             (b"xmlns:some".as_slice(), b"http://some.org".as_slice(), true, true),
             (b"xmlns:other", b"http://other.com", true, true),
@@ -1548,12 +1631,7 @@ mod tests {
             verify_true!(attribute.is_ok())?;
             expect_eq!(
                 attribute.unwrap(),
-                Attribute {
-                    key: Vec::<u8>::from(key),
-                    value: Vec::<u8>::from(value),
-                    local_name_valid,
-                    prefix_valid,
-                }
+                expected_attribute(key, value, local_name_valid, prefix_valid)
             );
         }
         expect_true!(attr_iter.next().is_none());

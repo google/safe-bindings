@@ -310,21 +310,15 @@ class QuickReader::Attribute {
   Attribute(Attribute&& other) noexcept
       : reader_(std::exchange(other.reader_, nullptr)),
         attribute_(std::move(other.attribute_)),
-        local_name_(std::exchange(other.local_name_, std::nullopt)),
-        namespace_prefix_(std::exchange(other.namespace_prefix_, std::nullopt)),
         resolved_namespace_(
             std::exchange(other.resolved_namespace_, std::nullopt)) {}
   Attribute& operator=(Attribute&& other) noexcept {
     if (this != &other) {
       // Drop destination Rust state before moving (see `Data::operator=`).
-      local_name_.reset();
-      namespace_prefix_.reset();
       resolved_namespace_.reset();
       attribute_ = rust::Attribute();
       reader_ = std::exchange(other.reader_, nullptr);
       attribute_ = std::move(other.attribute_);
-      local_name_ = std::exchange(other.local_name_, std::nullopt);
-      namespace_prefix_ = std::exchange(other.namespace_prefix_, std::nullopt);
       resolved_namespace_ =
           std::exchange(other.resolved_namespace_, std::nullopt);
     }
@@ -333,7 +327,10 @@ class QuickReader::Attribute {
   ~Attribute() = default;
 
   // WARNING: The returned string_views from Attribute methods are NOT
-  // null-terminated. Do NOT pass `.data()` to C-style APIs expecting
+  // null-terminated, empty views may have `data() == nullptr` (check `empty()`
+  // before forwarding `(data(), size())` to C APIs such as `memcpy`/`memcmp`),
+  // and returned string_views must not outlive `*this` (or the Attribute it was
+  // moved into). Do NOT pass `.data()` to C-style APIs expecting
   // null-terminated strings.
   absl::string_view QualifiedName() & ABSL_ATTRIBUTE_LIFETIME_BOUND;
   absl::string_view QualifiedName() && = delete;
@@ -365,16 +362,8 @@ class QuickReader::Attribute {
       : reader_(ABSL_DIE_IF_NULL(reader)), attribute_(std::move(attribute)) {}
 
   rust::QuickReader* reader_;  // Not owned.
-  // Owns the key and value, which are returned as views into it.
+  // Owns `[key | value]` in a single buffer, exposed as views via accessors.
   rust::Attribute attribute_;
-  // The following 3 fields are computed by Rust on demand, so they are lazily
-  // initialized to avoid the work if not needed, which might frequently be
-  // the case.
-  std::optional<rs_std::Vec<uint8_t>> local_name_;
-  // The double-optional is on purpose: the outer one is for the lazy retrieval.
-  // The inner one matches the Rust API, which can signal that there was no
-  // prefix (no ":" in the qualified name) as opposed to an empty prefix.
-  std::optional<std::optional<rs_std::Vec<uint8_t>>> namespace_prefix_;
   std::optional<rs_std::Vec<uint8_t>> resolved_namespace_;
 };
 
@@ -401,10 +390,10 @@ class QuickReader::Attributes {
   //
   // Lifetime: the returned Attribute holds a non-owning pointer to the
   // QuickReader's heap-allocated parser state (used by ResolvedNamespace()),
-  // and its accessors hand out views into cached buffers owned by the
-  // Attribute itself. The QuickReader must outlive the Attribute, and the
-  // Attribute (or the instance it was moved into) must outlive any view taken
-  // from it.
+  // and its accessors hand out views into its packed buffer (and lazily cached
+  // ResolvedNamespace() buffer) owned by the Attribute itself. The QuickReader
+  // must outlive the Attribute, and the Attribute (or the instance it was moved
+  // into) must outlive any view taken from it.
   //
   // KNOWN GAP: the return type routes through std::optional, and
   // `std::optional::operator->` is the one optional accessor that is neither

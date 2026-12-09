@@ -1791,6 +1791,7 @@ TEST(QuickReaderTest,
     // Deterministically verify that moved-from shells were reset rather than
     // receiving `<inner>`'s prior borrows (including the unconsumed `b='2'`
     // attribute) via `crubit::MemSwap`.
+    // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(outer_start.name.LocalName().empty());
     EXPECT_THAT(outer_start.name.ResolvedNamespace(),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
@@ -1803,7 +1804,9 @@ TEST(QuickReaderTest,
     EXPECT_TRUE((*outer_attr)->Value().empty());
     EXPECT_THAT((*outer_attr)->ResolvedNamespace(),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
+    // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(outer_text.data.Content().empty());
+    // NOLINTNEXTLINE(bugprone-use-after-move)
     EXPECT_TRUE(outer_ref.data.Content().empty());
     EXPECT_TRUE(outer_ref.expanded.empty());
   }
@@ -1860,7 +1863,8 @@ TEST(QuickReaderTest, SelfMoveAssignmentPreservesHandlesAndReader) {
   QuickReader::Text& text_self = text;
   text = std::move(text_self);
   EXPECT_EQ(text.data.Content(), "body_text");
-  text.data = std::move(data_self);
+  QuickReader::Data& data_self_again = text.data;
+  text.data = std::move(data_self_again);
   EXPECT_EQ(text.data.Content(), "body_text");
 
   absl::StatusOr<QuickReader::Event> ev3 = reader.NextEvent();
@@ -1878,6 +1882,78 @@ TEST(QuickReaderTest, SelfMoveAssignmentPreservesHandlesAndReader) {
   QuickReader::End& end_self = end;
   end = std::move(end_self);
   EXPECT_EQ(end.name.QualifiedName(), "p:root");
+}
+
+TEST(QuickReaderTest, AttributeEmptyViewsAndMalformedColonNames) {
+  absl::StatusOr<QuickReader> reader_or =
+      QuickReader::CreateOwning("<root :a='' b:='' :='' p:k='v'/>");
+  ASSERT_THAT(reader_or, IsOk());
+  QuickReader reader = *std::move(reader_or);
+  absl::StatusOr<QuickReader::Event> ev = reader.NextEvent();
+  ASSERT_THAT(ev, IsOk());
+  QuickReader::Start start = std::move(std::get<QuickReader::Start>(*ev));
+
+  // :a -> empty prefix (invalid), local "a" (valid), empty value.
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a1 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a1, IsOk());
+  ASSERT_TRUE(a1->has_value());
+  EXPECT_EQ((*a1)->QualifiedName(), ":a");
+  EXPECT_EQ((*a1)->LocalName(), "a");
+  ASSERT_TRUE((*a1)->NamespacePrefix().has_value());
+  EXPECT_EQ(*(*a1)->NamespacePrefix(), "");
+  EXPECT_EQ((*a1)->Value(), "");
+  EXPECT_TRUE((*a1)->LocalNameValid());
+  EXPECT_FALSE((*a1)->PrefixValid());
+
+  // b: -> prefix "b" (valid), empty local name (invalid).
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a2 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a2, IsOk());
+  ASSERT_TRUE(a2->has_value());
+  EXPECT_EQ((*a2)->LocalName(), "");
+  EXPECT_EQ((*a2)->NamespacePrefix(), "b");
+  EXPECT_FALSE((*a2)->LocalNameValid());
+  EXPECT_TRUE((*a2)->PrefixValid());
+
+  // : -> empty prefix (invalid), empty local name (invalid).
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a3 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a3, IsOk());
+  ASSERT_TRUE(a3->has_value());
+  EXPECT_EQ((*a3)->LocalName(), "");
+  ASSERT_TRUE((*a3)->NamespacePrefix().has_value());
+  EXPECT_EQ(*(*a3)->NamespacePrefix(), "");
+  EXPECT_FALSE((*a3)->LocalNameValid());
+  EXPECT_FALSE((*a3)->PrefixValid());
+
+  // p:k -> views point directly inside QualifiedName() without extra copies.
+  absl::StatusOr<std::optional<QuickReader::Attribute>> a4 =
+      start.attributes.NextAttribute();
+  ASSERT_THAT(a4, IsOk());
+  ASSERT_TRUE(a4->has_value());
+  absl::string_view qn = (*a4)->QualifiedName();
+  absl::string_view ln = (*a4)->LocalName();
+  std::optional<absl::string_view> pref = (*a4)->NamespacePrefix();
+  absl::string_view val = (*a4)->Value();
+  EXPECT_EQ(qn, "p:k");
+  EXPECT_EQ(ln, "k");
+  ASSERT_TRUE(pref.has_value());
+  EXPECT_EQ(*pref, "p");
+  EXPECT_EQ(val, "v");
+  EXPECT_EQ(pref->data(), qn.data());
+  EXPECT_EQ(ln.data(), qn.substr(2).data());
+
+  // Moving the Attribute preserves view addresses into the packed Rust Vec<u8>
+  // even after the moved-from shell is destroyed.
+  QuickReader::Attribute moved_attr = std::move(**a4);
+  a4->reset();
+  EXPECT_EQ(qn, "p:k");
+  EXPECT_EQ(ln, "k");
+  EXPECT_EQ(*pref, "p");
+  EXPECT_EQ(val, "v");
+  EXPECT_EQ(qn.data(), moved_attr.QualifiedName().data());
+  EXPECT_EQ(val.data(), moved_attr.Value().data());
 }
 
 }  // namespace

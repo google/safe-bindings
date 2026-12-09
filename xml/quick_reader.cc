@@ -79,11 +79,11 @@ absl::Status XmlErrorToStatus(rust::XmlError err) {
 }
 
 absl::StatusOr<absl::string_view> ResolveNamespace(
-    const rs_std::Vec<uint8_t>& qualified_name,
+    rs_std::SliceRef<const uint8_t> qualified_name,
     std::optional<rs_std::Vec<uint8_t>>& cache,
     absl::FunctionRef<
         rs_std::Result<rust::ResolvedName, rust::XmlError>(
-            const rs_std::Vec<uint8_t>&)>
+            rs_std::SliceRef<const uint8_t>)>
         resolver) {
   if (!cache.has_value()) {
     rs_std::Result<rust::ResolvedName, rust::XmlError>
@@ -177,8 +177,10 @@ absl::StatusOr<absl::string_view> QuickReader::Name::ResolvedNamespace() &
     return absl::FailedPreconditionError("Moved-from Name.");
   }
   return ResolveNamespace(
-      ReturnCached(qualified_name_, [this]() { return event_.qname(); }),
-      resolved_namespace_, [this](const rs_std::Vec<uint8_t>& qualified_name) {
+      StringViewFromVecU8(
+          ReturnCached(qualified_name_, [this]() { return event_.qname(); })),
+      resolved_namespace_,
+      [this](rs_std::SliceRef<const uint8_t> qualified_name) {
         return reader_->resolve_tag(qualified_name);
       });
 }
@@ -314,20 +316,22 @@ size_t QuickReader::LastErrorPosition() const {
 
 absl::string_view QuickReader::Attribute::QualifiedName() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  // `attribute_` already owns the key and value, so view them without copying.
-  return StringViewFromVecU8(attribute_.key);
+  return StringViewFromSlice(attribute_.key());
 }
 
 absl::string_view QuickReader::Attribute::LocalName() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(
-      ReturnCached(local_name_, [this]() { return attribute_.local_name(); }));
+  return StringViewFromSlice(attribute_.local_name());
 }
 
 std::optional<absl::string_view> QuickReader::Attribute::NamespacePrefix() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return ReturnCachedOptional(
-      namespace_prefix_, [this]() { return attribute_.namespace_prefix(); });
+  std::optional<rs_std::SliceRef<const uint8_t>> prefix =
+      attribute_.namespace_prefix();
+  if (!prefix.has_value()) {
+    return std::nullopt;
+  }
+  return StringViewFromSlice(*prefix);
 }
 
 absl::StatusOr<absl::string_view> QuickReader::Attribute::ResolvedNamespace() &
@@ -335,15 +339,16 @@ absl::StatusOr<absl::string_view> QuickReader::Attribute::ResolvedNamespace() &
   if (reader_ == nullptr) {
     return absl::FailedPreconditionError("Moved-from Attribute.");
   }
-  return ResolveNamespace(attribute_.key, resolved_namespace_,
-                          [this](const rs_std::Vec<uint8_t>& qualified_key) {
-                            return reader_->resolve_attribute(qualified_key);
-                          });
+  return ResolveNamespace(
+      attribute_.key(), resolved_namespace_,
+      [this](rs_std::SliceRef<const uint8_t> qualified_key) {
+        return reader_->resolve_attribute(qualified_key);
+      });
 }
 
 absl::string_view QuickReader::Attribute::Value() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(attribute_.value);
+  return StringViewFromSlice(attribute_.value());
 }
 
 bool QuickReader::Attribute::LocalNameValid() const {

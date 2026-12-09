@@ -83,12 +83,12 @@ TEST(QuickReaderBindingsTests, SmokeTest) {
   std::optional<Attribute> opt_attr = std::move(attr_result).value();
   ASSERT_TRUE(opt_attr.has_value());
   Attribute attribute = std::move(*opt_attr);
-  EXPECT_THAT(attribute.key, VecU8Is("b"));
+  EXPECT_THAT(attribute.key(), VecU8Is("b"));
   EXPECT_THAT(attribute.local_name(), VecU8Is("b"));
   EXPECT_TRUE(attribute.local_name_valid);
   EXPECT_TRUE(attribute.prefix_valid);
-  EXPECT_FALSE(attribute.namespace_prefix().has_value());
-  EXPECT_THAT(attribute.value, VecU8Is("c"));
+  EXPECT_EQ(attribute.namespace_prefix(), std::nullopt);
+  EXPECT_THAT(attribute.value(), VecU8Is("c"));
 
   ResultAttribute attr_result_eof = attrs.next_attribute();
   ASSERT_TRUE(attr_result_eof.has_value());
@@ -141,7 +141,7 @@ TEST(QuickReaderBindingsTests, WhitespaceInAttributeValues) {
   std::optional<Attribute> opt_attr = std::move(attr_result).value();
   ASSERT_TRUE(opt_attr.has_value());
   Attribute attribute = std::move(*opt_attr);
-  EXPECT_THAT(attribute.value, VecU8Is(" c    d"));
+  EXPECT_THAT(attribute.value(), VecU8Is(" c    d"));
 
   ResultAttribute attr_result_eof = attrs.next_attribute();
   ASSERT_TRUE(attr_result_eof.has_value());
@@ -179,11 +179,11 @@ TEST(QuickReaderBindingsTests, Namespaces) {
   std::optional<Attribute> opt_attr1 = std::move(attr_result1).value();
   ASSERT_TRUE(opt_attr1.has_value());
   Attribute attribute1 = std::move(*opt_attr1);
-  EXPECT_THAT(attribute1.value, VecU8Is("c"));
+  EXPECT_THAT(attribute1.value(), VecU8Is("c"));
   EXPECT_THAT(attribute1.local_name(), VecU8Is("b"));
   EXPECT_THAT(attribute1.namespace_prefix(), Optional(VecU8Is("other")));
   ResultResolvedName resolved_result2 =
-      reader.resolve_attribute(std::move(attribute1.key));
+      reader.resolve_attribute(attribute1.key());
   ASSERT_TRUE(resolved_result2.has_value());
   ResolvedName resolved_name2 = std::move(resolved_result2).value();
   EXPECT_THAT(resolved_name2.local_name, VecU8Is("b"));
@@ -266,11 +266,11 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   std::optional<Attribute> opt_attr1 = std::move(attr_result1).value();
   ASSERT_TRUE(opt_attr1.has_value());
   Attribute attribute1 = std::move(*opt_attr1);
-  EXPECT_THAT(attribute1.value, VecU8Is("c"));
+  EXPECT_THAT(attribute1.value(), VecU8Is("c"));
   EXPECT_THAT(attribute1.local_name(), VecU8Is("b"));
   EXPECT_THAT(attribute1.namespace_prefix(), Optional(VecU8Is("other")));
   ResultResolvedName resolved_result2 =
-      reader.resolve_attribute(std::move(attribute1.key));
+      reader.resolve_attribute(attribute1.key());
   ASSERT_TRUE(resolved_result2.has_value());
   ResolvedName resolved_name2 = std::move(resolved_result2).value();
   EXPECT_THAT(resolved_name2.local_name, VecU8Is("b"));
@@ -282,10 +282,10 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   std::optional<Attribute> opt_attr2 = std::move(attr_result2).value();
   ASSERT_TRUE(opt_attr2.has_value());
   Attribute attribute2 = std::move(*opt_attr2);
-  EXPECT_THAT(attribute2.key, VecU8Is("xmlns:some"));
+  EXPECT_THAT(attribute2.key(), VecU8Is("xmlns:some"));
   EXPECT_THAT(attribute2.local_name(), VecU8Is("some"));
   EXPECT_THAT(attribute2.namespace_prefix(), Optional(VecU8Is("xmlns")));
-  EXPECT_THAT(attribute2.value, VecU8Is("http://some.org"));
+  EXPECT_THAT(attribute2.value(), VecU8Is("http://some.org"));
 
   // 3) xmlns:other
   ResultAttribute attr_result3 = attrs.next_attribute();
@@ -293,10 +293,10 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   std::optional<Attribute> opt_attr3 = std::move(attr_result3).value();
   ASSERT_TRUE(opt_attr3.has_value());
   Attribute attribute3 = std::move(*opt_attr3);
-  EXPECT_THAT(attribute3.key, VecU8Is("xmlns:other"));
+  EXPECT_THAT(attribute3.key(), VecU8Is("xmlns:other"));
   EXPECT_THAT(attribute3.local_name(), VecU8Is("other"));
   EXPECT_THAT(attribute3.namespace_prefix(), Optional(VecU8Is("xmlns")));
-  EXPECT_THAT(attribute3.value, VecU8Is("http://other.com"));
+  EXPECT_THAT(attribute3.value(), VecU8Is("http://other.com"));
 
   // 4) xmlns
   ResultAttribute attr_result4 = attrs.next_attribute();
@@ -304,10 +304,10 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   std::optional<Attribute> opt_attr4 = std::move(attr_result4).value();
   ASSERT_TRUE(opt_attr4.has_value());
   Attribute attribute4 = std::move(*opt_attr4);
-  EXPECT_THAT(attribute4.key, VecU8Is("xmlns"));
+  EXPECT_THAT(attribute4.key(), VecU8Is("xmlns"));
   EXPECT_THAT(attribute4.local_name(), VecU8Is("xmlns"));
-  EXPECT_FALSE(attribute4.namespace_prefix().has_value());
-  EXPECT_THAT(attribute4.value, VecU8Is("example"));
+  EXPECT_EQ(attribute4.namespace_prefix(), std::nullopt);
+  EXPECT_THAT(attribute4.value(), VecU8Is("example"));
 
   // 5) xmlns:-
   ResultAttribute attr_result5 = attrs.next_attribute();
@@ -315,10 +315,10 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   std::optional<Attribute> opt_attr5 = std::move(attr_result5).value();
   ASSERT_TRUE(opt_attr5.has_value());
   Attribute attribute5 = std::move(*opt_attr5);
-  EXPECT_THAT(attribute5.key, VecU8Is("xmlns:-"));
+  EXPECT_THAT(attribute5.key(), VecU8Is("xmlns:-"));
   EXPECT_THAT(attribute5.local_name(), VecU8Is("-"));
   EXPECT_THAT(attribute5.namespace_prefix(), Optional(VecU8Is("xmlns")));
-  EXPECT_THAT(attribute5.value, VecU8Is("invalid"));
+  EXPECT_THAT(attribute5.value(), VecU8Is("invalid"));
   EXPECT_FALSE(attribute5.local_name_valid);
   EXPECT_TRUE(attribute5.prefix_valid);
 
