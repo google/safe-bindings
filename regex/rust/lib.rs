@@ -100,6 +100,10 @@ where
     T: Num,
     <T as Num>::FromStrRadixErr: std::fmt::Display,
 {
+    if radix != 0 && !(2..=36).contains(&radix) {
+        return Err(format!("Invalid radix {radix}: must be 0 or in 2..=36").into());
+    }
+
     if slice.is_empty() {
         return Err("Empty match is not a valid integer".to_string().into());
     }
@@ -158,6 +162,16 @@ where
     } else if radix == 16 && (string.starts_with("0x") || string.starts_with("0X")) {
         string = &string[2..];
         prefix_skipped = true;
+    }
+
+    if string.starts_with(['+', '-']) {
+        return Err(format!(
+            "Error parsing {} as a {} in base {}: unexpected sign",
+            original_string_with_sign,
+            std::any::type_name::<T>(),
+            radix
+        )
+        .into());
     }
 
     if string.is_empty() {
@@ -1176,6 +1190,42 @@ mod tests {
         check_parse_integer!(u64, 10, "18446744073709551615", u64::MAX);
         check_bad_integer!(u64, 10, "18446744073709551616", "too large");
         check_bad_integer!(u64, 10, "-1", "invalid digit");
+    }
+
+    #[gtest]
+    fn test_invalid_radix() {
+        for radix in [i32::MIN, -1, 1, 37, i32::MAX] {
+            check_bad_integer!(i32, radix, "123", "Invalid radix");
+            check_bad_integer!(u32, radix, "123", "Invalid radix");
+        }
+        // Boundary valid radices still work.
+        check_parse_integer!(i32, 2, "1010", 10);
+        check_parse_integer!(i32, 36, "z", 35);
+
+        // Verify Match::parse_as_i32 returns Err instead of panicking across FFI.
+        let re = Regex::new(b"(.*)").unwrap();
+        expect_that!(re.find(b"123").unwrap().parse_as_i32(-1), err(anything()));
+    }
+
+    #[gtest]
+    fn test_sign_after_prefix() {
+        // Auto-detected radix (radix=0): reject signs after 0x/0X/0 prefixes.
+        for input in [
+            "0x-1", "0X-1", "+0x-1", "-0x-1", "0x+1", "+0x+1", "0-1", "+0-1", "-0-1", "0+1", "+0+1",
+        ] {
+            check_bad_integer!(i32, 0, input, "unexpected sign");
+        }
+        // Explicit hex radix (radix=16): reject signs after 0x/0X prefix.
+        for input in ["0x-1", "0X-1", "+0x-1", "-0x-1", "0x+1", "+0x+1"] {
+            check_bad_integer!(i32, 16, input, "unexpected sign");
+        }
+        // Valid signed prefixed integers still parse cleanly.
+        check_parse_integer!(i32, 0, "-0x1", -1);
+        check_parse_integer!(i32, 0, "+0x1", 1);
+        check_parse_integer!(i32, 0, "-07", -7);
+        check_parse_integer!(i32, 0, "+07", 7);
+        check_parse_integer!(i32, 16, "-0x1", -1);
+        check_parse_integer!(i32, 16, "+0x1", 1);
     }
 
     macro_rules! check_parse_float {
