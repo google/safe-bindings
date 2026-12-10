@@ -103,6 +103,42 @@ pub struct ToStringOptions {
     pub spaced: bool,
 }
 
+/// Formatting options for `ToStringPretty`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[crubit_annotate::must_bind]
+pub struct ToStringPrettyOptions {
+    /// If true, reorders entries in all nested objects alphabetically before serializing.
+    pub sort_keys: bool,
+    /// If true, appends a trailing `\n` to the serialized JSON string.
+    pub trailing_newline: bool,
+}
+
+fn serialize_value(
+    value: &Value,
+    sort_keys: bool,
+    trailing_newline: bool,
+    format: impl FnOnce(&serde_json::Value) -> serde_json::Result<String>,
+) -> ToStringResult {
+    let mut sorted_value;
+    let target = if sort_keys {
+        sorted_value = value.clone();
+        sorted_value.sort_all_objects();
+        &sorted_value.value
+    } else {
+        &value.value
+    };
+    // Serialization can fail if:
+    // - the value is not valid JSON, e.g. contains non-string keys or infinite numbers -->
+    //   impossible for serde_json::Value, which represents any _valid_ JSON value
+    // - the underlying buffer errors on write --> impossible for `Vec<u8>` / `String`
+    let mut serialized = format(target).expect("Value is guaranteed to be serializable to JSON");
+    if trailing_newline {
+        serialized.push('\n');
+    }
+    serialized
+}
+
 /// Serializes the given [Value] to a string of JSON.
 #[crubit_annotate::cpp_name("ToString")]
 pub fn to_string(value: &Value) -> ToStringResult {
@@ -115,41 +151,39 @@ pub fn to_string(value: &Value) -> ToStringResult {
 #[crubit_annotate::must_bind]
 #[crubit_annotate::cpp_name("ToString")]
 pub fn to_string_with_options(value: &Value, options: ToStringOptions) -> ToStringResult {
-    let mut sorted_value;
-    let target = if options.sort_keys {
-        sorted_value = value.clone();
-        sorted_value.sort_all_objects();
-        &sorted_value.value
-    } else {
-        &value.value
-    };
-    // Serialization can fail if:
-    // - the value is not valid JSON, e.g. contains non-string keys or infinite numbers -->
-    //   impossible for serde_json::Value, which represents any _valid_ JSON value
-    // - the underlying buffer errors on write --> impossible for `Vec<u8>` / `String`
-    let mut serialized = if options.spaced {
-        let mut buf = Vec::with_capacity(128);
-        let mut serializer = Serializer::with_formatter(&mut buf, SpacedFormatter);
-        target.serialize(&mut serializer).expect("Value is guaranteed to be serializable to JSON");
-        String::from_utf8(buf).expect("serde_json always produces valid UTF-8")
-    } else {
-        serde_json::to_string(target).expect("Value is guaranteed to be serializable to JSON")
-    };
-    if options.trailing_newline {
-        serialized.push('\n');
-    }
-    serialized
+    serialize_value(value, options.sort_keys, options.trailing_newline, |target| {
+        if options.spaced {
+            let mut buf = Vec::with_capacity(128);
+            let mut serializer = Serializer::with_formatter(&mut buf, SpacedFormatter);
+            target.serialize(&mut serializer)?;
+            Ok(String::from_utf8(buf).expect("serde_json always produces valid UTF-8"))
+        } else {
+            serde_json::to_string(target)
+        }
+    })
 }
 
 /// Serializes the given [Value] to a pretty-printed string of JSON.
 #[crubit_annotate::cpp_name("ToStringPretty")]
 pub fn to_string_pretty(value: &Value) -> ToStringResult {
-    // Serialization can fail if:
-    // - the value is not valid JSON, e.g. contains non-string keys or infinite numbers -->
-    //   impossible for serde_json::Value, which represents any _valid_ JSON value
-    // - the underlying buffer errors on write --> impossible for `String`
-    serde_json::to_string_pretty(&value.value)
-        .expect("Value is guaranteed to be serializable to JSON")
+    to_string_pretty_with_options(value, ToStringPrettyOptions::default())
+}
+
+/// Serializes the given [Value] to a pretty-printed string of JSON according to `options` without
+/// mutating `value`.
+#[must_use]
+#[crubit_annotate::must_bind]
+#[crubit_annotate::cpp_name("ToStringPretty")]
+pub fn to_string_pretty_with_options(
+    value: &Value,
+    options: ToStringPrettyOptions,
+) -> ToStringResult {
+    serialize_value(
+        value,
+        options.sort_keys,
+        options.trailing_newline,
+        serde_json::to_string_pretty,
+    )
 }
 
 /// A JSON value.

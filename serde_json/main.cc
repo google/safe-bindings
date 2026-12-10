@@ -40,6 +40,12 @@ int main(int argc, char** argv) {
                        .as_str())
             << "\n";
 
+  std::cout << "Pretty sorted JSON:\n"
+            << std::string_view(
+                   rust::ToStringPretty(
+                       json, {.sort_keys = true, .trailing_newline = true})
+                       .as_str());
+
   if (auto name = json["name"].as_str(); name.has_value()) {
     std::cout << "Name: " << std::string_view(*name) << std::endl;
   }
