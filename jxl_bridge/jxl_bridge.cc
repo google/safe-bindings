@@ -81,7 +81,7 @@ absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
     absl::Span<const uint8_t>& data, ChannelLayout channel_layout,
     DataType data_type, absl::Span<uint8_t> output) {
   // A poisoned decoder reports that ahead of the pixel-layout checks below.
-  ABSL_RETURN_IF_ERROR(decoder_.check_not_poisoned());
+  RETURN_IF_ERROR(decoder_.check_not_poisoned());
   if (!decoder_.has_pixel_layout()) {
     ABSL_RETURN_IF_ERROR(SetPixelLayout(channel_layout, data_type));
   } else if (decoder_.output_channel_layout() != channel_layout ||
@@ -95,7 +95,7 @@ absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
 
 absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
     absl::Span<const uint8_t>& data, absl::Span<uint8_t> output) {
-  ABSL_RETURN_IF_ERROR(decoder_.check_not_poisoned());
+  RETURN_IF_ERROR(decoder_.check_not_poisoned());
   if (!decoder_.has_pixel_layout()) {
     return absl::FailedPreconditionError(
         "SetPixelLayout must be called before DecodeFrame");
@@ -109,7 +109,7 @@ absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
 absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
     absl::Span<const uint8_t>& data, absl::Span<uint8_t> output,
     absl::Span<uint8_t> extra_channels) {
-  ABSL_RETURN_IF_ERROR(decoder_.check_not_poisoned());
+  RETURN_IF_ERROR(decoder_.check_not_poisoned());
   if (!decoder_.has_pixel_layout()) {
     return absl::FailedPreconditionError(
         "SetPixelLayoutWithExtraChannels must be called before DecodeFrame");
@@ -219,15 +219,16 @@ absl::StatusOr<DecodedImage> DecodeJxl(
   std::vector<uint8_t> pixels(buffer_bytes);
 
   ABSL_ASSIGN_OR_RETURN(const FeedResult result,
-                   decoder.DecodeFrame(remaining, channel_layout, data_type,
-                                       absl::MakeSpan(pixels)));
+                        decoder.DecodeFrame(remaining, channel_layout,
+                                            data_type, absl::MakeSpan(pixels)));
   if (result != FeedResult::Done) {
     return absl::InvalidArgumentError("Failed to decode JXL frame");
   }
 
   // Read the profile only after DecodeFrame: setting the pixel layout can
   // change the decoder's output color profile.
-  ABSL_ASSIGN_OR_RETURN(std::vector<uint8_t> icc_profile, decoder.GetIccProfile());
+  ABSL_ASSIGN_OR_RETURN(std::vector<uint8_t> icc_profile,
+                        decoder.GetIccProfile());
 
   DecodedImage image;
   image.pixels = std::move(pixels);
