@@ -197,20 +197,26 @@ absl::StatusOr<DecodedImage> DecodeJxl(
   }
   num_samples *= info.height;
 
-  const size_t pixel_bytes =
-      NumChannels(channel_layout) * BytesPerSample(data_type);
-  if (pixel_bytes > SIZE_MAX / num_samples) {
+  const size_t num_channels = NumChannels(channel_layout);
+  if (num_channels > SIZE_MAX / num_samples) {
     return absl::InvalidArgumentError(
-        "Image buffer size overflows: dimensions * channels");
+        "Image sample count overflows: dimensions * channels");
   }
-  num_samples *= pixel_bytes;
+  num_samples *= num_channels;
 
   // sample_limit 0 is treated as no limit.
   if (sample_limit > 0 && num_samples > sample_limit) {
-    return absl::OutOfRangeError("Image buffer size exceeds sample limit");
+    return absl::OutOfRangeError("Image sample count exceeds sample limit");
   }
 
-  std::vector<uint8_t> pixels(num_samples);
+  const size_t bytes_per_sample = BytesPerSample(data_type);
+  if (bytes_per_sample > SIZE_MAX / num_samples) {
+    return absl::InvalidArgumentError(
+        "Image buffer size overflows: samples * bytes_per_sample");
+  }
+  const size_t buffer_bytes = num_samples * bytes_per_sample;
+
+  std::vector<uint8_t> pixels(buffer_bytes);
 
   ABSL_ASSIGN_OR_RETURN(const FeedResult result,
                    decoder.DecodeFrame(remaining, channel_layout, data_type,

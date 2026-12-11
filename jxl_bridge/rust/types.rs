@@ -292,7 +292,8 @@ impl JxlBridgeFrameHeader {
     pub(crate) fn from_jxl_frame_header(fh: &jxl::api::JxlFrameHeader) -> Self {
         Self {
             name: fh.name.clone(),
-            duration_seconds: fh.duration.unwrap_or(0.0),
+            // `jxl::api::JxlFrameHeader::duration` is in milliseconds.
+            duration_seconds: fh.duration.unwrap_or(0.0) / 1000.0,
             width: fh.size.0 as u32,
             height: fh.size.1 as u32,
         }
@@ -430,5 +431,32 @@ pub(crate) fn build_pixel_format(
             decode_extra_channels.then_some(jxl_data_format);
             num_extra_channels
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_header_converts_duration_ms_to_seconds() {
+        let fh = jxl::api::JxlFrameHeader {
+            name: "frame0".to_string(),
+            duration: Some(50.0),
+            size: (128, 64),
+        };
+        let bridge_fh = JxlBridgeFrameHeader::from_jxl_frame_header(&fh);
+        assert_eq!(bridge_fh.name, "frame0");
+        assert_eq!(bridge_fh.width, 128);
+        assert_eq!(bridge_fh.height, 64);
+        assert!((bridge_fh.duration_seconds - 0.05).abs() < 1e-12);
+
+        let zero_fh =
+            jxl::api::JxlFrameHeader { name: String::new(), duration: Some(0.0), size: (1, 1) };
+        assert_eq!(JxlBridgeFrameHeader::from_jxl_frame_header(&zero_fh).duration_seconds, 0.0);
+
+        let none_fh =
+            jxl::api::JxlFrameHeader { name: String::new(), duration: None, size: (1, 1) };
+        assert_eq!(JxlBridgeFrameHeader::from_jxl_frame_header(&none_fh).duration_seconds, 0.0);
     }
 }

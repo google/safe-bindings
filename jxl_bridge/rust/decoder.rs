@@ -444,6 +444,11 @@ impl JxlBridgeDecoder {
         let Some(jxl_info) = self.jxl_info.as_ref() else {
             return precondition_err("Header has not been decoded yet");
         };
+        if !matches!(self.state, DecoderState::HeaderDecoded | DecoderState::FrameHeaderDecoded) {
+            return precondition_err(
+                "decode_frame can only be called after header is decoded and while frames remain",
+            );
+        }
 
         // Extract what we need from the borrowed references before the
         // mutable borrows below invalidate them.
@@ -456,23 +461,21 @@ impl JxlBridgeDecoder {
         let bytes_per_sample = data_format.bytes_per_sample();
         let num_extra_planes =
             pixel_format.extra_channel_format.iter().filter(|format| format.is_some()).count();
-        let image_size = jxl_info.size;
 
-        // Drive through frame header if needed, then decode the frame.
-        let header_result = self.decode_frame_header_inner(data)?;
-        let header_consumed = header_result.consumed;
-        if header_result.status == JxlBridgeFeedResult::NeedsMoreInput {
-            return status::ok(header_result);
-        }
-
-        // Use frame header dimensions when not coalescing, otherwise use
-        // the image-level dimensions.
+        // Determine frame dimensions before consuming any input bytes so an
+        // undersized buffer fails without advancing the inner decoder past the
+        // caller's input span. When coalescing is enabled, output dimensions are
+        // always the image-level dimensions; otherwise the frame header must be
+        // decoded first via `decode_frame_header`.
         let (width, height) = if self.coalescing {
-            (image_size.0, image_size.1)
+            jxl_info.size
         } else {
-            let fh = self.frame_header.as_ref().ok_or_else(|| {
-                status::internal("Frame header not cached after decode_frame_header")
-            })?;
+            let Some(fh) = self.frame_header.as_ref() else {
+                return precondition_err(
+                    "decode_frame_header must be called before decode_frame when coalescing is \
+                     disabled",
+                );
+            };
             (fh.width as usize, fh.height as usize)
         };
         let row_bytes = width
@@ -512,6 +515,13 @@ impl JxlBridgeDecoder {
                  need {required_extra_bytes} bytes, got {}",
                 extra_output.len()
             )));
+        }
+
+        // Drive through frame header if needed, then decode the frame.
+        let header_result = self.decode_frame_header_inner(data)?;
+        let header_consumed = header_result.consumed;
+        if header_result.status == JxlBridgeFeedResult::NeedsMoreInput {
+            return status::ok(header_result);
         }
 
         let mut output_bufs = Vec::with_capacity(1 + num_extra_planes);
@@ -852,5 +862,59 @@ mod tests {
             assert_eq!(err.code(), status::StatusCode::INTERNAL);
             assert!(err.message().contains("Decoder is poisoned after a previous panic"));
         }
+    }
+
+    fn test_jxl_basic_info() -> JxlBasicInfo {
+        JxlBasicInfo {
+            size: (4, 4),
+            bit_depth: jxl::api::JxlBitDepth::Int { bits_per_sample: 8 },
+            orientation: jxl::api::Orientation::Identity,
+            extra_channels: Vec::new(),
+            animation: None,
+            uses_original_profile: true,
+            tone_mapping: jxl::api::ToneMapping {
+                intensity_target: 255.0,
+                min_nits: 0.0,
+                relative_to_max_display: false,
+                linear_below: 0.0,
+            },
+            preview_size: None,
+        }
+    }
+
+    #[test]
+    fn decode_frame_rejects_done_state_before_buffer_checks() {
+        let mut decoder = JxlBridgeDecoder::new();
+        decoder.state = DecoderState::Done;
+        decoder.pixel_format = Some(types::build_pixel_format(
+            &JxlBridgeChannelLayout::Rgb,
+            &JxlBridgeSampleFormat::new(JxlBridgeDataType::U8),
+            0,
+            false,
+        ));
+        decoder.jxl_info = Some(test_jxl_basic_info());
+
+        let err = decoder.decode_frame(&[], &mut []).unwrap_err();
+        assert_eq!(err.code(), status::StatusCode::FAILED_PRECONDITION);
+        assert!(!err.message().contains("Output buffer too small"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn decode_frame_without_coalescing_requires_frame_header_first() {
+        let mut decoder = JxlBridgeDecoder::new();
+        decoder.coalescing = false;
+        decoder.state = DecoderState::HeaderDecoded;
+        decoder.pixel_format = Some(types::build_pixel_format(
+            &JxlBridgeChannelLayout::Rgb,
+            &JxlBridgeSampleFormat::new(JxlBridgeDataType::U8),
+            0,
+            false,
+        ));
+        decoder.jxl_info = Some(test_jxl_basic_info());
+        decoder.frame_header = None;
+
+        let err = decoder.decode_frame(&[], &mut []).unwrap_err();
+        assert_eq!(err.code(), status::StatusCode::FAILED_PRECONDITION);
+        assert!(err.message().contains("decode_frame_header"), "unexpected error: {err}");
     }
 }
