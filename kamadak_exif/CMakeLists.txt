@@ -35,6 +35,8 @@ set(ABSL_FIND_GOOGLETEST OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
@@ -84,4 +86,22 @@ target_link_libraries(exif_bridge_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(exif_bridge_test)
+gtest_discover_tests(exif_bridge_test TEST_PREFIX "exif_bridge_test.")
+
+add_executable(exif_bridge_cc_api_test rust/exif_bridge_cc_api_test.cc)
+target_link_libraries(exif_bridge_cc_api_test PRIVATE
+  rust
+  crubit_helpers
+  absl::strings
+  GTest::gmock
+  GTest::gtest_main
+)
+gtest_discover_tests(exif_bridge_cc_api_test TEST_PREFIX "exif_bridge_cc_api_test.")
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+add_test(
+  NAME kamadak_exif_rust_test
+  COMMAND "${CARGO_EXECUTABLE}" test
+    --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo_test"
+)
