@@ -404,8 +404,8 @@ class QuickReader::Attributes {
   // rejected, but it is an unpleasant spelling:
   //     absl::string_view v = (**attrs.NextAttribute()).Value();  // error
   // Prefer binding the optional to a named local:
-  //     ASSIGN_OR_RETURN(std::optional<Attribute> attr,
-  //                      attrs.NextAttribute());
+  //     ABSL_ASSIGN_OR_RETURN(std::optional<Attribute> attr,
+  //                           attrs.NextAttribute());
   //     if (attr.has_value()) { absl::string_view v = attr->Value(); ... }
   absl::StatusOr<std::optional<Attribute>> NextAttribute()
       ABSL_ATTRIBUTE_LIFETIME_BOUND;

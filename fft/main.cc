@@ -39,9 +39,9 @@ absl::Status RunComplexFftRoundTrip() {
 
   security::fft::FftPlan<double, 1> plan({input.size()});
   ABSL_RETURN_IF_ERROR(security::fft::Fft(absl::MakeConstSpan(input),
-                                     absl::MakeSpan(spectrum), plan));
+                                          absl::MakeSpan(spectrum), plan));
   ABSL_RETURN_IF_ERROR(security::fft::Ifft(absl::MakeConstSpan(spectrum),
-                                      absl::MakeSpan(recovered), plan));
+                                           absl::MakeSpan(recovered), plan));
 
   PrintComplex("1D FFT input:     ", input);
   PrintComplex("1D FFT output:    ", spectrum);
@@ -61,7 +61,7 @@ absl::Status RunLowPassFilterR2c() {
   std::vector<std::complex<double>> spectrum(kNumSamples / 2 + 1);
   security::fft::R2cFftPlan<double, 1> plan({kNumSamples});
   ABSL_RETURN_IF_ERROR(security::fft::FftR2c(absl::MakeConstSpan(noisy_signal),
-                                        absl::MakeSpan(spectrum), plan));
+                                             absl::MakeSpan(spectrum), plan));
 
   for (size_t bin = 2; bin < spectrum.size(); ++bin) {
     spectrum[bin] = {0.0, 0.0};
@@ -84,9 +84,9 @@ absl::Status Run2dDctRoundTrip() {
 
   security::fft::DctPlan<double, 2> plan({2, 3});
   ABSL_RETURN_IF_ERROR(security::fft::Dct2(absl::MakeConstSpan(block),
-                                      absl::MakeSpan(coeffs), plan));
+                                           absl::MakeSpan(coeffs), plan));
   ABSL_RETURN_IF_ERROR(security::fft::Dct3(absl::MakeConstSpan(coeffs),
-                                      absl::MakeSpan(recovered), plan));
+                                           absl::MakeSpan(recovered), plan));
 
   for (double& v : recovered) {
     v /= (2.0 * 2.0) * (2.0 * 3.0);
@@ -136,5 +136,3 @@ int main() {
   }
   return 0;
 }
-
-
