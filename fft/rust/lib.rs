@@ -562,7 +562,7 @@ expand_c2r_transform_variants! {
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use googletest::prelude::*;
 
     #[gtest]
