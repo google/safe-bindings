@@ -293,3 +293,262 @@ pub fn reject_entity_declarations(data: &[u8]) -> Result<(), EntityDeclarationEr
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    fn encode_utf16le_with_bom(xml: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn encode_utf16be_with_bom(xml: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        bytes
+    }
+
+    macro_rules! parameterized_scanner_tests {
+        ($($name:ident: ($xml:expr, $expected:expr),)*) => {
+            $(
+                #[gtest]
+                fn $name() {
+                    let xml = $xml;
+                    expect_eq!(reject_entity_declarations(xml.as_ref()), $expected);
+                }
+            )*
+        };
+    }
+
+    parameterized_scanner_tests! {
+        // Rejected <!ENTITY> declarations across encodings and DTD structures.
+        test_rejects_simple_internal_entity: (
+            b"<!DOCTYPE r [<!ENTITY e \"hello\">]><r>&e;</r>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_external_system_entity: (
+            b"<!DOCTYPE r [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_external_public_entity: (
+            b"<!DOCTYPE r [<!ENTITY e PUBLIC \"-//id//\" \"http://example.com\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_parameter_entity: (
+            b"<!DOCTYPE r [<!ENTITY % pe \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_utf8_bom_entity: (
+            b"\xEF\xBB\xBF<!DOCTYPE r [<!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_utf16le_bom_entity: (
+            encode_utf16le_with_bom("<!DOCTYPE r [<!ENTITY e \"x\">]><r/>"),
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_utf16be_bom_entity: (
+            encode_utf16be_with_bom("<!DOCTYPE r [<!ENTITY e \"x\">]><r/>"),
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_utf16le_surrogate_comment_before_entity: (
+            encode_utf16le_with_bom("<!-- \u{1F600} --><!DOCTYPE r [<!ENTITY e \"x\">]><r/>"),
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_latin1_non_utf8_prolog_comment_entity: (
+            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><!-- caf\xE9 --><!DOCTYPE r [<!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_without_space_after_keyword: (
+            b"<!DOCTYPEroot [<!ENTITY e \"x\">]><root/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_repeated_internal_subsets: (
+            b"<!DOCTYPE r [][<!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_system_literal_with_bracket: (
+            b"<!DOCTYPE r SYSTEM \"a[b\" [<!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_public_with_semicolon_and_mixed_quotes: (
+            b"<!DOCTYPE r PUBLIC \"a;'b\" 'c\"[d' [<!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_attlist_quoted_gt_double_before_entity: (
+            b"<!DOCTYPE r [<!ATTLIST r a CDATA \">'\"> <!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_attlist_quoted_gt_single_before_entity: (
+            b"<!DOCTYPE r [<!ATTLIST r a CDATA '>\"'> <!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_element_and_notation_before_entity: (
+            b"<!DOCTYPE r [<!ELEMENT r EMPTY><!NOTATION n SYSTEM \"x\"><!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_tab_after_entity_keyword: (
+            b"<!DOCTYPE r [<!ENTITY\te \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_pi_containing_gt_and_double_question_before_entity: (
+            b"<!DOCTYPE r [ <?pi > ??> <!ENTITY e \"x\"> ]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_doctype_comment_with_single_dash_before_entity: (
+            b"<!DOCTYPE r [ <!-- - --> <!ENTITY e \"x\"> ]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+        test_rejects_prolog_pi_with_double_question_and_comment_with_dash: (
+            b"  <?pi ??><!-- - --><!DOCTYPE r [<!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::EntityDeclarationNotAllowed)
+        ),
+
+        // Bare quotes directly inside internal subset fail closed without lexer emulation.
+        test_rejects_bare_double_quote_in_internal_subset: (
+            b"<!DOCTYPE r [\"a]b\" <!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::UnexpectedQuoteInInternalSubset)
+        ),
+        test_rejects_bare_single_quote_in_internal_subset: (
+            b"<!DOCTYPE r ['a]b' <!ENTITY e \"x\">]><r/>",
+            Err(EntityDeclarationError::UnexpectedQuoteInInternalSubset)
+        ),
+        test_rejects_bare_quote_comment_masking: (
+            b"<!DOCTYPE r [ \"<!-- \" -->\" <!ENTITY e \"x\"> ]><r/>",
+            Err(EntityDeclarationError::UnexpectedQuoteInInternalSubset)
+        ),
+        test_rejects_bare_quote_cdata_masking: (
+            b"<!DOCTYPE r [ \"<![CDATA[\" \"]]>\" <!ENTITY e \"x\"> ]><r/>",
+            Err(EntityDeclarationError::UnexpectedQuoteInInternalSubset)
+        ),
+        test_rejects_bare_quote_markup_decl_masking: (
+            b"<!DOCTYPE r [ \"<!A '\"' >\" <!ENTITY e \"x\"> ]><r/>",
+            Err(EntityDeclarationError::UnexpectedQuoteInInternalSubset)
+        ),
+        test_rejects_bare_quote_gt_doctype_restore_masking: (
+            b"<!DOCTYPE r [ \">\" \"<!DOCTYPE\" <!ENTITY e \"x\"> ]><r/>",
+            Err(EntityDeclarationError::UnexpectedQuoteInInternalSubset)
+        ),
+
+        // Accepted entity-free inputs and malformed syntax deferred to `xml` v1.
+        test_accepts_plain_element: (b"<root/>", Ok(())),
+        test_accepts_empty_input: (b"", Ok(())),
+        test_accepts_non_tag_start: (b"text", Ok(())),
+        test_accepts_simple_doctype: (b"<!DOCTYPE html><html/>", Ok(())),
+        test_accepts_entity_free_internal_subset: (
+            b"<?xml version=\"1.0\"?>\
+              <!-- <!ENTITY fake \"x\"> -->\
+              <?pi <!ENTITY fake \"x\"> ?>\
+              <!DOCTYPE r SYSTEM \"http://example.com/a[ENTITY]\" [\
+                <!-- <!ENTITY commented \"x\"> -->\
+                <?pi <!ENTITY pi \"x\"> ?>\
+                <!ELEMENT r (#PCDATA)>\
+                <!ATTLIST r a CDATA \"<!ENTITY fake 'x'>]\">\
+                <!NOTATION n SYSTEM \"http://example.com/n\">\
+              ]><r/>",
+            Ok(())
+        ),
+        test_defers_unclosed_prolog_pi: (b"<?pi <!DOCTYPE r [<!ENTITY e \"x\">]>", Ok(())),
+        test_defers_malformed_prolog_comment_double_dash: (
+            b"<!-- -- --><!DOCTYPE r [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_prolog_bang_dash: (
+            b"<!- --><!DOCTYPE r [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_prolog_doctype_typo: (
+            b"<!DOCTYPX r [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_prolog_unknown_bang: (b"<!FOO>", Ok(())),
+        test_defers_malformed_outside_quote_with_lt: (
+            b"<!DOCTYPE r SYSTEM \"a<b\" [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_outside_quote_with_gt: (
+            b"<!DOCTYPE r SYSTEM \"a>b\" [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_outside_quote_with_amp: (
+            b"<!DOCTYPE r SYSTEM \"a&b\" [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_unclosed_outside_quote: (b"<!DOCTYPE r SYSTEM \"unclosed", Ok(())),
+        test_defers_malformed_outside_lt_amp_semi: (
+            b"<!DOCTYPE r < [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_outside_amp: (
+            b"<!DOCTYPE r & [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_outside_semi: (
+            b"<!DOCTYPE r ; [<!ENTITY e \"x\">]><r/>",
+            Ok(())
+        ),
+        test_defers_unclosed_doctype: (b"<!DOCTYPE r", Ok(())),
+        test_defers_malformed_internal_subset_unclosed_pi: (
+            b"<!DOCTYPE r [ <?pi <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_internal_subset_comment_double_dash: (
+            b"<!DOCTYPE r [ <!-- -- --> <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_internal_subset_unknown_bang: (
+            b"<!DOCTYPE r [ <!FOO> <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_internal_subset_unknown_tag: (
+            b"<!DOCTYPE r [ <foo> <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_internal_subset_pe_ref: (
+            b"<!DOCTYPE r [ %pe; <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_markup_decl_too_long: (
+            b"<!DOCTYPE r [ <!ABCDEFGHI x> <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_markup_decl_unknown_name: (
+            b"<!DOCTYPE r [ <!EFOO x> <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_markup_decl_no_space: (
+            b"<!DOCTYPE r [ <!ENTITY> <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_malformed_markup_decl_lt_outside_quotes: (
+            b"<!DOCTYPE r [ <!ATTLIST r < > <!ENTITY e \"x\"> ]><r/>",
+            Ok(())
+        ),
+        test_defers_unclosed_markup_decl: (b"<!DOCTYPE r [ <!ATTLIST r", Ok(())),
+        test_defers_unclosed_markup_decl_name: (b"<!DOCTYPE r [ <!ENT", Ok(())),
+        test_defers_unclosed_internal_subset: (b"<!DOCTYPE r [ ", Ok(())),
+        test_defers_utf16le_unpaired_low_surrogate: (
+            vec![0xFF, 0xFE, 0x00, 0xDC, b'<', 0x00],
+            Ok(())
+        ),
+        test_defers_utf16be_truncated_unit: (vec![0xFE, 0xFF, 0x00], Ok(())),
+    }
+
+    #[gtest]
+    fn test_error_display_messages() {
+        expect_eq!(
+            EntityDeclarationError::EntityDeclarationNotAllowed.to_string(),
+            "XML entity declarations are not allowed"
+        );
+        expect_eq!(
+            EntityDeclarationError::UnexpectedQuoteInInternalSubset.to_string(),
+            "Unexpected quote in DOCTYPE internal subset"
+        );
+    }
+}
