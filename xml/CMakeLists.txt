@@ -54,7 +54,6 @@ add_library(xml_lib
   xmltree.cc
 )
 target_include_directories(xml_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_compile_definitions(xml_lib PUBLIC ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS)
 target_link_libraries(xml_lib
   PUBLIC
     absl::die_if_null
@@ -64,7 +63,7 @@ target_link_libraries(xml_lib
     absl::span
     rust
   PRIVATE
-    absl::log
+    absl::absl_log
     absl::core_headers
     absl::overload
     absl::status_macros

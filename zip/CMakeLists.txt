@@ -35,7 +35,7 @@ target_link_libraries(zip_reader INTERFACE absl::statusor absl::span)
 target_include_directories(zip_reader INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 add_library(zip_reader_status reader_status.cc reader_status.h)
-target_link_libraries(zip_reader_status PUBLIC absl::status PRIVATE absl::check absl::cord absl::strings)
+target_link_libraries(zip_reader_status PUBLIC absl::status PRIVATE absl::absl_check absl::cord absl::strings)
 target_include_directories(zip_reader_status PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 add_library(zip_converters converters.cc converters.h)
