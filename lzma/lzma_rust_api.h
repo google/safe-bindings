@@ -420,7 +420,10 @@ lzma_ret lzma_stream_encoder(lzma_stream* strm, const lzma_filter* filters,
 // initialization options. Matching liblzma, `memlimit_threading`,
 // `memlimit_stop`, and reserved fields are ignored (and need not be
 // initialized). `timeout` is accepted for compatibility and ignored (calls to
-// `lzma_code` block until progress or completion).
+// `lzma_code` block until progress or completion). Pre-filters (such as
+// `LZMA_FILTER_DELTA` or BCJ filters) in `options->filters` are currently
+// unsupported and rejected with `LZMA_OPTIONS_ERROR`; only a plain
+// `LZMA_FILTER_LZMA2` chain or `options->filters == NULL` is accepted.
 //
 // Returns `LZMA_OK` upon successful initialization, `LZMA_OPTIONS_ERROR`
 // if the options are invalid or unsupported, or `LZMA_PROG_ERROR` if

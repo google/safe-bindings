@@ -3,10 +3,11 @@
 use crate::state::InternalState;
 use crate::types::{
     lzma_filter, lzma_internal_s, lzma_options_bcj, lzma_options_delta, lzma_ret, lzma_stream,
-    LZMA_DATA_ERROR, LZMA_FILTER_ARM, LZMA_FILTER_ARM64, LZMA_FILTER_ARMTHUMB, LZMA_FILTER_DELTA,
-    LZMA_FILTER_IA64, LZMA_FILTER_POWERPC, LZMA_FILTER_RISCV, LZMA_FILTER_SPARC, LZMA_FILTER_X86,
-    LZMA_FORMAT_ERROR, LZMA_MEMLIMIT_ERROR, LZMA_MEM_ERROR, LZMA_MF_BT4, LZMA_MF_HC4,
-    LZMA_MODE_FAST, LZMA_MODE_NORMAL, LZMA_OPTIONS_ERROR, LZMA_PROG_ERROR,
+    LZMA_DATA_ERROR, LZMA_DELTA_TYPE_BYTE, LZMA_FILTER_ARM, LZMA_FILTER_ARM64,
+    LZMA_FILTER_ARMTHUMB, LZMA_FILTER_DELTA, LZMA_FILTER_IA64, LZMA_FILTER_POWERPC,
+    LZMA_FILTER_RISCV, LZMA_FILTER_SPARC, LZMA_FILTER_X86, LZMA_FORMAT_ERROR, LZMA_MEMLIMIT_ERROR,
+    LZMA_MEM_ERROR, LZMA_MF_BT4, LZMA_MF_HC4, LZMA_MODE_FAST, LZMA_MODE_NORMAL, LZMA_OPTIONS_ERROR,
+    LZMA_PROG_ERROR,
 };
 
 use lzma_rust2::{Action, EncodeMode, FilterConfig, MfType};
@@ -14,6 +15,8 @@ use std::io::{self, ErrorKind};
 
 pub(crate) const LZMA_VLI_UNKNOWN: u64 = u64::MAX;
 pub(crate) const FILTERS_MAX: usize = 4;
+pub(crate) const LZMA_DELTA_DIST_MIN: u32 = 1;
+pub(crate) const LZMA_DELTA_DIST_MAX: u32 = 256;
 
 pub(crate) const LZMA_MEMUSAGE_BASE: u64 = 1 << 15;
 
@@ -47,18 +50,27 @@ pub(crate) unsafe fn parse_filters<'a>(
 /// Converts a C `lzma_filter` into a `FilterConfig`.
 ///
 /// # Safety
-/// If `f.options` is not null, it must point to a valid configuration struct matching `f.id`
-/// (`lzma_options_delta` for DELTA filters, `lzma_options_bcj` for BCJ filters).
+/// If `f.options` is not null, it must be properly aligned, dereferenceable for the
+/// configuration struct matching `f.id` (`lzma_options_delta` for DELTA filters,
+/// `lzma_options_bcj` for BCJ filters) within a single live allocation, and not
+/// concurrently mutated for the duration of this call. For DELTA filters, `type_`
+/// and `dist` must be initialized (`reserved_*` fields are unread per liblzma's
+/// contract and may be uninitialized). For BCJ filters, `start_offset` must be
+/// initialized.
 pub(crate) unsafe fn filter_config_from_c(f: &lzma_filter) -> Option<FilterConfig> {
     if f.id == LZMA_FILTER_DELTA.into() {
-        let property = if f.options.is_null() {
-            1
-        } else {
-            // SAFETY: The `options` pointer is valid if non-null, pointing to `lzma_options_delta`.
-            let lzma_opts = unsafe { &*(f.options as *const lzma_options_delta) };
-            lzma_opts.dist
-        };
-        Some(FilterConfig::new_delta(property))
+        // SAFETY: If `f.options` is non-null, it is properly aligned, dereferenceable for
+        // `size_of::<lzma_options_delta>()` bytes within a single live allocation, and
+        // unmutated for this call per `# Safety`. Only `type_` and `dist` are read below
+        // (unread `reserved_*` fields may be uninitialized per liblzma's contract, which
+        // is sound under UCG#414).
+        let delta_opts = unsafe { f.options.cast_const().cast::<lzma_options_delta>().as_ref() }?;
+        if delta_opts.type_ != LZMA_DELTA_TYPE_BYTE
+            || !(LZMA_DELTA_DIST_MIN..=LZMA_DELTA_DIST_MAX).contains(&delta_opts.dist)
+        {
+            return None;
+        }
+        Some(FilterConfig::new_delta(delta_opts.dist))
     } else {
         let constructor: Option<fn(u32) -> FilterConfig> = match f.id {
             id if id == LZMA_FILTER_X86.into() => Some(FilterConfig::new_bcj_x86),
