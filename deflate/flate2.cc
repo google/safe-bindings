@@ -11,6 +11,7 @@
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/unit.h"
 #include "support/rs_std/vec.h"
@@ -112,8 +113,8 @@ absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::read_to_end(
   if (!result_vec_u8.has_value()) {
     rust::read::BoundedReadError err = std::move(result_vec_u8).err();
     absl::string_view msg = StringViewFromVecU8(err.message);
-    if (err.code.tag ==
-        rust::read::BoundedReadErrorCode::Tag::OutOfRange) {
+    if (rs::holds_alternative<
+            rust::read::BoundedReadErrorCode::OutOfRange>(err.code)) {
       return absl::OutOfRangeError(msg);
     }
     return absl::InvalidArgumentError(msg);

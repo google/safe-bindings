@@ -18,6 +18,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/slice_ref.h"
@@ -67,13 +68,16 @@ std::optional<absl::string_view> ReturnCachedOptional(
 
 absl::Status XmlErrorToStatus(rust::XmlError err) {
   std::string msg(StringViewFromVecU8(err.message));
-  switch (err.code.tag) {
-    case rust::XmlErrorCode::Tag::InvalidArgument:
-      return absl::InvalidArgumentError(msg);
-    case rust::XmlErrorCode::Tag::FailedPrecondition:
-      return absl::FailedPreconditionError(msg);
-    case rust::XmlErrorCode::Tag::Internal:
-      return absl::InternalError(msg);
+  if (rs::holds_alternative<rust::XmlErrorCode::InvalidArgument>(
+          err.code)) {
+    return absl::InvalidArgumentError(msg);
+  }
+  if (rs::holds_alternative<rust::XmlErrorCode::FailedPrecondition>(
+          err.code)) {
+    return absl::FailedPreconditionError(msg);
+  }
+  if (rs::holds_alternative<rust::XmlErrorCode::Internal>(err.code)) {
+    return absl::InternalError(msg);
   }
   return absl::InternalError(msg);
 }
@@ -249,60 +253,65 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
     return XmlErrorToStatus(std::move(result).err());
   }
   rust::XmlEvent event = std::move(result).value();
-  switch (event.event_type().tag) {
-    case rust::EventType::Tag::Empty:
-    case rust::EventType::Tag::Start: {
-      rs_std::Result<rs_std::Option<rust::Range>,
-                     rust::XmlError>
-          range_result = reader_->subtree_range();
-      if (!range_result.has_value()) {
-        absl::Status status = XmlErrorToStatus(std::move(range_result).err());
-        return absl::Status(
-            status.code(), absl::StrCat("Range is not ok: ", status.message()));
-      }
-      std::optional<rust::Range> opt_range =
-          std::move(range_result).value();
-      std::optional<absl::string_view> inner_xml;
-      std::optional<absl::string_view> outer_xml;
-      if (opt_range.has_value()) {
-        ASSIGN_OR_RETURN(Substrings substrings,
-                         RangeToString(std::move(*opt_range), xml_));
-        inner_xml = substrings.inner;
-        outer_xml = substrings.outer;
-      }
-      rust::Attributes attrs = event.attrs();
-      bool self_closing =
-          event.event_type().tag == rust::EventType::Tag::Empty;
-      return Start(Name(std::move(event), reader_.get()),
-                   Attributes(std::move(attrs), reader_.get()), inner_xml,
-                   outer_xml, self_closing);
+  rust::EventType event_type = event.event_type();
+  if (rs::holds_alternative<rust::EventType::Empty>(event_type) ||
+      rs::holds_alternative<rust::EventType::Start>(event_type)) {
+    rs_std::Result<rs_std::Option<rust::Range>, rust::XmlError>
+        range_result = reader_->subtree_range();
+    if (!range_result.has_value()) {
+      absl::Status status = XmlErrorToStatus(std::move(range_result).err());
+      return absl::Status(status.code(),
+                          absl::StrCat("Range is not ok: ", status.message()));
     }
-    case rust::EventType::Tag::End:
-      return End{.name = Name(std::move(event), reader_.get())};
-    case rust::EventType::Tag::Text:
-      return Text{.data = Data(std::move(event))};
-    case rust::EventType::Tag::CData:
-      return CData{.data = Data(std::move(event))};
-    case rust::EventType::Tag::Comment:
-      return Comment{.data = Data(std::move(event))};
-    case rust::EventType::Tag::Decl:
-      return Decl{.data = Data(std::move(event))};
-    case rust::EventType::Tag::PI:
-      return PI{.data = Data(std::move(event))};
-    case rust::EventType::Tag::DocType:
-      return DocType{.data = Data(std::move(event))};
-    case rust::EventType::Tag::GeneralRef: {
-      std::string expanded(StringViewFromSlice(event.expanded_entity()));
-      return GeneralRef(Data(std::move(event)), std::move(expanded));
+    std::optional<rust::Range> opt_range =
+        std::move(range_result).value();
+    std::optional<absl::string_view> inner_xml;
+    std::optional<absl::string_view> outer_xml;
+    if (opt_range.has_value()) {
+      ASSIGN_OR_RETURN(Substrings substrings,
+                       RangeToString(std::move(*opt_range), xml_));
+      inner_xml = substrings.inner;
+      outer_xml = substrings.outer;
     }
-    case rust::EventType::Tag::Eof:
-      return Eof{};
+    rust::Attributes attrs = event.attrs();
+    bool self_closing =
+        rs::holds_alternative<rust::EventType::Empty>(event_type);
+    return Start(Name(std::move(event), reader_.get()),
+                 Attributes(std::move(attrs), reader_.get()), inner_xml,
+                 outer_xml, self_closing);
+  }
+  if (rs::holds_alternative<rust::EventType::End>(event_type)) {
+    return End{.name = Name(std::move(event), reader_.get())};
+  }
+  if (rs::holds_alternative<rust::EventType::Text>(event_type)) {
+    return Text{.data = Data(std::move(event))};
+  }
+  if (rs::holds_alternative<rust::EventType::CData>(event_type)) {
+    return CData{.data = Data(std::move(event))};
+  }
+  if (rs::holds_alternative<rust::EventType::Comment>(event_type)) {
+    return Comment{.data = Data(std::move(event))};
+  }
+  if (rs::holds_alternative<rust::EventType::Decl>(event_type)) {
+    return Decl{.data = Data(std::move(event))};
+  }
+  if (rs::holds_alternative<rust::EventType::PI>(event_type)) {
+    return PI{.data = Data(std::move(event))};
+  }
+  if (rs::holds_alternative<rust::EventType::DocType>(event_type)) {
+    return DocType{.data = Data(std::move(event))};
+  }
+  if (rs::holds_alternative<rust::EventType::GeneralRef>(event_type)) {
+    std::string expanded(StringViewFromSlice(event.expanded_entity()));
+    return GeneralRef(Data(std::move(event)), std::move(expanded));
+  }
+  if (rs::holds_alternative<rust::EventType::Eof>(event_type)) {
+    return Eof{};
   }
   // If this is reached, the event value is likely invalid and undefined
   // behaviour might be triggering. Following go/logging#severity, this
   // means the need to abort.
-  LOG(FATAL) << "Invalid event type: "
-             << static_cast<int>(event.event_type().tag);
+  LOG(FATAL) << "Invalid event type";
 }
 
 QuickReader::Span QuickReader::LastEventSpan() const {

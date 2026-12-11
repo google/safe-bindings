@@ -13,6 +13,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
 #include "crubit/alloc.h"
@@ -53,15 +54,18 @@ absl::Status ParseErrorToStatus(const ParseError& err) {
 
 absl::Status TreeErrorToStatus(const TreeError& err) {
   std::string msg = TreeErrorToString(err);
-  switch (err.kind().tag) {
-    case TreeErrorKind::Tag::DocumentMismatch:
-      return absl::InvalidArgumentError(msg);
-    case TreeErrorKind::Tag::NodeNotFound:
-      return absl::NotFoundError(msg);
-    case TreeErrorKind::Tag::InvalidNodeType:
-      return absl::FailedPreconditionError(msg);
-    case TreeErrorKind::Tag::InvalidOperation:
-      return absl::InvalidArgumentError(msg);
+  TreeErrorKind kind = err.kind();
+  if (rs::holds_alternative<TreeErrorKind::DocumentMismatch>(kind)) {
+    return absl::InvalidArgumentError(msg);
+  }
+  if (rs::holds_alternative<TreeErrorKind::NodeNotFound>(kind)) {
+    return absl::NotFoundError(msg);
+  }
+  if (rs::holds_alternative<TreeErrorKind::InvalidNodeType>(kind)) {
+    return absl::FailedPreconditionError(msg);
+  }
+  if (rs::holds_alternative<TreeErrorKind::InvalidOperation>(kind)) {
+    return absl::InvalidArgumentError(msg);
   }
   return absl::UnknownError(msg);
 }
@@ -114,17 +118,21 @@ absl::StatusOr<NodeType> XmlDocument::GetNodeType(XmlNodeId node_id) const {
       doc_.node_type(node_id.id_);
   if (!res.has_value()) return TreeErrorToStatus(res.err());
 
-  switch (res->tag) {
-    case rust::xmltree_bindings::NodeType::Tag::Element:
-      return NodeType::kElement;
-    case rust::xmltree_bindings::NodeType::Tag::Comment:
-      return NodeType::kComment;
-    case rust::xmltree_bindings::NodeType::Tag::CData:
-      return NodeType::kCData;
-    case rust::xmltree_bindings::NodeType::Tag::Text:
-      return NodeType::kText;
-    case rust::xmltree_bindings::NodeType::Tag::ProcessingInstruction:
-      return NodeType::kProcessingInstruction;
+  if (rs::holds_alternative<rust::xmltree_bindings::NodeType::Element>(*res)) {
+    return NodeType::kElement;
+  }
+  if (rs::holds_alternative<rust::xmltree_bindings::NodeType::Comment>(*res)) {
+    return NodeType::kComment;
+  }
+  if (rs::holds_alternative<rust::xmltree_bindings::NodeType::CData>(*res)) {
+    return NodeType::kCData;
+  }
+  if (rs::holds_alternative<rust::xmltree_bindings::NodeType::Text>(*res)) {
+    return NodeType::kText;
+  }
+  if (rs::holds_alternative<rust::xmltree_bindings::NodeType::ProcessingInstruction>(
+          *res)) {
+    return NodeType::kProcessingInstruction;
   }
   return absl::InternalError("Unknown NodeType tag");
 }
@@ -186,8 +194,9 @@ absl::StatusOr<std::string> XmlDocument::GetAttribute(
 
   Result<StrRef, TreeError> res = doc_.get_attribute(node_id.id_, *str_ref);
   if (!res.has_value()) {
-    if (res.err().kind().tag ==
-        rust::xmltree_bindings::TreeErrorKind::Tag::InvalidOperation) {
+    if (rs::holds_alternative<
+            rust::xmltree_bindings::TreeErrorKind::InvalidOperation>(
+            res.err().kind())) {
       return absl::NotFoundError(absl::StrCat("Attribute not found: ", name));
     }
     return TreeErrorToStatus(res.err());
