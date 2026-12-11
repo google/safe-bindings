@@ -129,6 +129,9 @@ pub unsafe extern "C" fn lzma_stream_encoder(
 
 /// Initialize `.xz` multithreaded stream encoder using the provided options.
 ///
+/// Pre-filters (such as `LZMA_FILTER_DELTA` or BCJ filters) in `options->filters` are currently
+/// unsupported and rejected with `LZMA_OPTIONS_ERROR`.
+///
 /// # Safety
 /// `strm` must be null or point to a valid, writable `lzma_stream`. The caller must have
 /// exclusive ownership of the struct (no concurrent aliasing) during this call.
@@ -177,6 +180,12 @@ pub unsafe extern "C" fn lzma_stream_encoder_mt(
         let Ok(o) = (unsafe { state::xz_options_from_filters(mt.filters, check_type) }) else {
             return LZMA_OPTIONS_ERROR;
         };
+        // `lzma_rust2::XzWriterMt` writes `options.filters` into XZ block headers without applying
+        // pre-filters in worker threads, producing corrupt streams. Reject pre-filter chains until
+        // upstream `XzWriterMt` supports them.
+        if !o.filters.is_empty() {
+            return LZMA_OPTIONS_ERROR;
+        }
         o
     } else {
         // The preset might contain the EXTREME flag. We remove it here
