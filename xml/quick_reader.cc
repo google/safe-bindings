@@ -12,7 +12,7 @@
 #include "absl/base/attributes.h"
 #include "absl/functional/function_ref.h"
 #include "absl/functional/overload.h"
-#include "absl/log/log.h"
+#include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -208,7 +208,7 @@ QuickReader& QuickReader::operator=(QuickReader&& other) noexcept {
 absl::StatusOr<QuickReader> QuickReader::CreateInternal(
     std::unique_ptr<const std::string> owned_xml, absl::string_view xml,
     Config config) {
-  ASSIGN_OR_RETURN(rs_std::StrRef str_ref, ToStrRef(xml));
+  ABSL_ASSIGN_OR_RETURN(rs_std::StrRef str_ref, ToStrRef(xml));
   rs_std::Result<rust::QuickReader, rust::XmlError> reader =
       rust::QuickReader::create_with_config(std::move(str_ref),
                                                     ToRustConfig(config));
@@ -265,8 +265,8 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
       std::optional<absl::string_view> inner_xml;
       std::optional<absl::string_view> outer_xml;
       if (opt_range.has_value()) {
-        ASSIGN_OR_RETURN(Substrings substrings,
-                         RangeToString(std::move(*opt_range), xml_));
+        ABSL_ASSIGN_OR_RETURN(Substrings substrings,
+                              RangeToString(std::move(*opt_range), xml_));
         inner_xml = substrings.inner;
         outer_xml = substrings.outer;
       }
@@ -301,8 +301,8 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
   // If this is reached, the event value is likely invalid and undefined
   // behaviour might be triggering. Following go/logging#severity, this
   // means the need to abort.
-  LOG(FATAL) << "Invalid event type: "
-             << static_cast<int>(event.event_type().tag);
+  ABSL_LOG(FATAL) << "Invalid event type: "
+                  << static_cast<int>(event.event_type().tag);
 }
 
 QuickReader::Span QuickReader::LastEventSpan() const {
