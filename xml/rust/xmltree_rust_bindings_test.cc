@@ -12,6 +12,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
 #include "crubit/alloc.h"
@@ -32,12 +33,12 @@ using ::rs_std::SliceRef;
 using ::rs_std::StrRef;
 using ::testing::_;
 using ::testing::Eq;
-using ::testing::Field;
 using ::testing::HasSubstr;
 using ::testing::Optional;
 using ::testing::SizeIs;
 using ::testing::TestParamInfo;
 using ::testing::TestWithParam;
+using ::testing::Truly;
 using ::testing::Values;
 using ::rust::xmltree_bindings::Attribute;
 using ::rust::xmltree_bindings::DEFAULT_MAX_DEPTH;
@@ -186,7 +187,7 @@ TEST(XmlTreeBindingsTest, ParseAndTraverseDocument) {
   // should never ever fail, but we check anyway.
   Result<NodeType, TreeError> comment_type = doc->node_type(comment_id);
   ASSERT_THAT(ToStatusOr(comment_type), IsOk());
-  EXPECT_EQ(comment_type->tag, NodeType::Tag::Comment);
+  EXPECT_TRUE(rs::holds_alternative<NodeType::Comment>(*comment_type));
 
   EXPECT_THAT(ToStatusOr(doc->node_text(comment_id)),
               IsOkAndHolds(Eq(" comment node ")));
@@ -481,9 +482,11 @@ TEST(XmlTreeBindingsTest, ProcessingInstructionGetTextTest) {
 
   // First child is PI with data
   NodeId child0_id = children.data()[0];
-  EXPECT_THAT(ToStatusOr(doc->node_type(child0_id)),
-              IsOkAndHolds(
-                  Field(&NodeType::tag, NodeType::Tag::ProcessingInstruction)));
+  EXPECT_THAT(
+      ToStatusOr(doc->node_type(child0_id)),
+      IsOkAndHolds(Truly([](const NodeType& type) {
+        return rs::holds_alternative<NodeType::ProcessingInstruction>(type);
+      })));
   EXPECT_THAT(ToStatusOr(doc->node_name(child0_id)),
               IsOkAndHolds(Eq("target")));
   EXPECT_THAT(ToStatusOr(doc->node_text(child0_id)),
@@ -491,9 +494,11 @@ TEST(XmlTreeBindingsTest, ProcessingInstructionGetTextTest) {
 
   // Second child is PI without data
   NodeId child1_id = children.data()[1];
-  EXPECT_THAT(ToStatusOr(doc->node_type(child1_id)),
-              IsOkAndHolds(
-                  Field(&NodeType::tag, NodeType::Tag::ProcessingInstruction)));
+  EXPECT_THAT(
+      ToStatusOr(doc->node_type(child1_id)),
+      IsOkAndHolds(Truly([](const NodeType& type) {
+        return rs::holds_alternative<NodeType::ProcessingInstruction>(type);
+      })));
   EXPECT_THAT(ToStatusOr(doc->node_name(child1_id)),
               IsOkAndHolds(Eq("empty_pi")));
   EXPECT_THAT(ToStatusOr(doc->node_text(child1_id)), IsOkAndHolds(Eq("")));
@@ -519,7 +524,7 @@ TEST(XmlTreeBindingsTest, NodeCreationTest) {
   NodeId text_id = doc.create_text_node("new_text");
   Result<NodeType, TreeError> text_type = doc.node_type(text_id);
   ASSERT_THAT(ToStatusOr(text_type), IsOk());
-  EXPECT_EQ(text_type->tag, NodeType::Tag::Text);
+  EXPECT_TRUE(rs::holds_alternative<NodeType::Text>(*text_type));
   EXPECT_THAT(ToStatusOr(doc.node_text(text_id)), IsOkAndHolds("new_text"));
   EXPECT_THAT(ToStatusOr(doc.node_parent(text_id)),
               IsOkAndHolds(Eq(std::nullopt)));

@@ -9,11 +9,13 @@
 
 #include "crubit_helpers/string_conversions.h"
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/vec.h"
@@ -26,55 +28,52 @@ namespace {
 using ::security::crubit_helpers::StringViewFromVecU8;
 
 rust::reader::Format ToRustFormat(Format format) {
-  rust::reader::Format result;
   switch (format) {
     case Format::kPng:
-      result.tag = rust::reader::Format::Tag::Png;
-      break;
+      return rust::reader::Format::Png::Make();
     case Format::kJpeg:
-      result.tag = rust::reader::Format::Tag::Jpeg;
-      break;
+      return rust::reader::Format::Jpeg::Make();
     case Format::kGif:
-      result.tag = rust::reader::Format::Tag::Gif;
-      break;
+      return rust::reader::Format::Gif::Make();
     case Format::kWebP:
-      result.tag = rust::reader::Format::Tag::WebP;
-      break;
+      return rust::reader::Format::WebP::Make();
     case Format::kTiff:
-      result.tag = rust::reader::Format::Tag::Tiff;
-      break;
+      return rust::reader::Format::Tiff::Make();
     case Format::kBmp:
-      result.tag = rust::reader::Format::Tag::Bmp;
-      break;
+      return rust::reader::Format::Bmp::Make();
     case Format::kIco:
-      result.tag = rust::reader::Format::Tag::Ico;
-      break;
+      return rust::reader::Format::Ico::Make();
     case Format::kJxl:
-      result.tag = rust::reader::Format::Tag::Jxl;
-      break;
+      return rust::reader::Format::Jxl::Make();
   }
-  return result;
 }
 
 Format FromRustFormat(rust::reader::Format format) {
-  switch (format.tag) {
-    case rust::reader::Format::Tag::Png:
-      return Format::kPng;
-    case rust::reader::Format::Tag::Jpeg:
-      return Format::kJpeg;
-    case rust::reader::Format::Tag::Gif:
-      return Format::kGif;
-    case rust::reader::Format::Tag::WebP:
-      return Format::kWebP;
-    case rust::reader::Format::Tag::Tiff:
-      return Format::kTiff;
-    case rust::reader::Format::Tag::Bmp:
-      return Format::kBmp;
-    case rust::reader::Format::Tag::Ico:
-      return Format::kIco;
-    case rust::reader::Format::Tag::Jxl:
-      return Format::kJxl;
+  if (rs::holds_alternative<rust::reader::Format::Png>(format)) {
+    return Format::kPng;
   }
+  if (rs::holds_alternative<rust::reader::Format::Jpeg>(format)) {
+    return Format::kJpeg;
+  }
+  if (rs::holds_alternative<rust::reader::Format::Gif>(format)) {
+    return Format::kGif;
+  }
+  if (rs::holds_alternative<rust::reader::Format::WebP>(format)) {
+    return Format::kWebP;
+  }
+  if (rs::holds_alternative<rust::reader::Format::Tiff>(format)) {
+    return Format::kTiff;
+  }
+  if (rs::holds_alternative<rust::reader::Format::Bmp>(format)) {
+    return Format::kBmp;
+  }
+  if (rs::holds_alternative<rust::reader::Format::Ico>(format)) {
+    return Format::kIco;
+  }
+  if (rs::holds_alternative<rust::reader::Format::Jxl>(format)) {
+    return Format::kJxl;
+  }
+  LOG(FATAL) << "Unknown rust::reader::Format";
 }
 
 absl::string_view StringViewFromSpanU8(absl::Span<const uint8_t> data) {
@@ -169,34 +168,37 @@ uint64_t ImageDecoder::GetHeight() { return decoder_.height(); }
 
 absl::StatusOr<ImageDecoder::Samples> ImageDecoder::ReadSamples() && {
   absl::Status status;
-  switch (decoder_.pixel_type().tag) {
-    case rust::image::PixelType::Tag::U8: {
-      std::vector<uint8_t> result(decoder_.total_bytes());
-      status = std::move(*this).ReadSamplesInto(absl::MakeSpan(result));
-      if (!status.ok()) {
-        return status;
-      }
-      return result;
+  const rust::image::PixelType pixel_type = decoder_.pixel_type();
+  if (rs::holds_alternative<rust::image::PixelType::U8>(
+          pixel_type)) {
+    std::vector<uint8_t> result(decoder_.total_bytes());
+    status = std::move(*this).ReadSamplesInto(absl::MakeSpan(result));
+    if (!status.ok()) {
+      return status;
     }
-    case rust::image::PixelType::Tag::U16: {
-      // This is a uint16_t vector, respect that when calculating the size.
-      std::vector<uint16_t> result(decoder_.total_bytes() / sizeof(uint16_t));
-      status = std::move(*this).ReadSamplesInto(absl::MakeSpan(result));
-      if (!status.ok()) {
-        return status;
-      }
-      return result;
-    }
-    case rust::image::PixelType::Tag::F32: {
-      // This is a float vector, respect that when calculating the size.
-      std::vector<float> result(decoder_.total_bytes() / sizeof(float));
-      status = std::move(*this).ReadSamplesInto(absl::MakeSpan(result));
-      if (!status.ok()) {
-        return status;
-      }
-      return result;
-    }
+    return result;
   }
+  if (rs::holds_alternative<rust::image::PixelType::U16>(
+          pixel_type)) {
+    // This is a uint16_t vector, respect that when calculating the size.
+    std::vector<uint16_t> result(decoder_.total_bytes() / sizeof(uint16_t));
+    status = std::move(*this).ReadSamplesInto(absl::MakeSpan(result));
+    if (!status.ok()) {
+      return status;
+    }
+    return result;
+  }
+  if (rs::holds_alternative<rust::image::PixelType::F32>(
+          pixel_type)) {
+    // This is a float vector, respect that when calculating the size.
+    std::vector<float> result(decoder_.total_bytes() / sizeof(float));
+    status = std::move(*this).ReadSamplesInto(absl::MakeSpan(result));
+    if (!status.ok()) {
+      return status;
+    }
+    return result;
+  }
+  LOG(FATAL) << "Unknown rust::image::PixelType";
 }
 
 absl::Status ImageDecoder::ReadSamplesIntoRaw(absl::Span<uint8_t> buffer) && {
@@ -206,22 +208,22 @@ absl::Status ImageDecoder::ReadSamplesIntoRaw(absl::Span<uint8_t> buffer) && {
 }
 
 absl::Status ImageDecoder::ReadSamplesInto(absl::Span<uint8_t> buffer) && {
-  CHECK_EQ(decoder_.pixel_type().tag,
-           rust::image::PixelType::Tag::U8);
+  CHECK(rs::holds_alternative<rust::image::PixelType::U8>(
+      decoder_.pixel_type()));
   Format format = GetFormat();
   absl::Status status = ToStatus(std::move(decoder_).read_u8_slice(buffer));
   return status;
 }
 absl::Status ImageDecoder::ReadSamplesInto(absl::Span<uint16_t> buffer) && {
-  CHECK_EQ(decoder_.pixel_type().tag,
-           rust::image::PixelType::Tag::U16);
+  CHECK(rs::holds_alternative<rust::image::PixelType::U16>(
+      decoder_.pixel_type()));
   Format format = GetFormat();
   absl::Status status = ToStatus(std::move(decoder_).read_u16_slice(buffer));
   return status;
 }
 absl::Status ImageDecoder::ReadSamplesInto(absl::Span<float> buffer) && {
-  CHECK_EQ(decoder_.pixel_type().tag,
-           rust::image::PixelType::Tag::F32);
+  CHECK(rs::holds_alternative<rust::image::PixelType::F32>(
+      decoder_.pixel_type()));
   Format format = GetFormat();
   absl::Status status = ToStatus(std::move(decoder_).read_f32_slice(buffer));
   return status;
@@ -261,27 +263,40 @@ absl::StatusOr<Frames> ImageDecoder::GetAllFrames() && {
 }
 
 PixelType ImageDecoder::GetPixelType() {
-  switch (decoder_.pixel_type().tag) {
-    case rust::image::PixelType::Tag::U8:
-      return PixelType::kUint8;
-    case rust::image::PixelType::Tag::U16:
-      return PixelType::kUint16;
-    case rust::image::PixelType::Tag::F32:
-      return PixelType::kFloat32;
+  const rust::image::PixelType pixel_type = decoder_.pixel_type();
+  if (rs::holds_alternative<rust::image::PixelType::U8>(
+          pixel_type)) {
+    return PixelType::kUint8;
   }
+  if (rs::holds_alternative<rust::image::PixelType::U16>(
+          pixel_type)) {
+    return PixelType::kUint16;
+  }
+  if (rs::holds_alternative<rust::image::PixelType::F32>(
+          pixel_type)) {
+    return PixelType::kFloat32;
+  }
+  LOG(FATAL) << "Unknown rust::image::PixelType";
 }
 
 ColorType ImageDecoder::GetColorType() {
-  switch (decoder_.color_type().tag) {
-    case rust::image::ColorType::Tag::L:
-      return ColorType::kL;
-    case rust::image::ColorType::Tag::La:
-      return ColorType::kLa;
-    case rust::image::ColorType::Tag::Rgb:
-      return ColorType::kRgb;
-    case rust::image::ColorType::Tag::Rgba:
-      return ColorType::kRgba;
+  const rust::image::ColorType color_type = decoder_.color_type();
+  if (rs::holds_alternative<rust::image::ColorType::L>(color_type)) {
+    return ColorType::kL;
   }
+  if (rs::holds_alternative<rust::image::ColorType::La>(
+          color_type)) {
+    return ColorType::kLa;
+  }
+  if (rs::holds_alternative<rust::image::ColorType::Rgb>(
+          color_type)) {
+    return ColorType::kRgb;
+  }
+  if (rs::holds_alternative<rust::image::ColorType::Rgba>(
+          color_type)) {
+    return ColorType::kRgba;
+  }
+  LOG(FATAL) << "Unknown rust::image::ColorType";
 }
 
 Strides ImageDecoder::GetStrides() {

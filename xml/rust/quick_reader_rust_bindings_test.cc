@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "crubit_helpers/string_conversions.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/str_ref.h"
@@ -73,7 +74,7 @@ TEST(QuickReaderBindingsTests, SmokeTest) {
   ResultXmlEvent result1 = reader.next_event();
   ASSERT_TRUE(result1.has_value());
   XmlEvent event1 = std::move(result1).value();
-  ASSERT_EQ(event1.event_type().tag, EventType::Tag::Start);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Start>(event1.event_type()));
   EXPECT_TRUE(event1.local_name_valid);
   EXPECT_TRUE(event1.prefix_valid);
   EXPECT_THAT(event1.local_name(), VecU8Is("test"));
@@ -98,14 +99,14 @@ TEST(QuickReaderBindingsTests, SmokeTest) {
   ResultXmlEvent result2 = reader.next_event();
   ASSERT_TRUE(result2.has_value());
   XmlEvent event2 = std::move(result2).value();
-  ASSERT_EQ(event2.event_type().tag, EventType::Tag::Text);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Text>(event2.event_type()));
   EXPECT_THAT(event2.content(), VecU8Is("inner"));
 
   // </test>
   ResultXmlEvent result3 = reader.next_event();
   ASSERT_TRUE(result3.has_value());
   XmlEvent event3 = std::move(result3).value();
-  ASSERT_EQ(event3.event_type().tag, EventType::Tag::End);
+  ASSERT_TRUE(rs::holds_alternative<EventType::End>(event3.event_type()));
   EXPECT_TRUE(event3.local_name_valid);
   EXPECT_TRUE(event3.prefix_valid);
   EXPECT_THAT(event3.local_name(), VecU8Is("test"));
@@ -113,14 +114,15 @@ TEST(QuickReaderBindingsTests, SmokeTest) {
   // EOF
   ResultXmlEvent result4 = reader.next_event();
   ASSERT_TRUE(result4.has_value());
-  ASSERT_EQ(std::move(result4).value().event_type().tag, EventType::Tag::Eof);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Eof>(
+      std::move(result4).value().event_type()));
 
   // EOF is being signalled forever.
   for (int i = 0; i < 10; ++i) {
     ResultXmlEvent result_loop = reader.next_event();
     ASSERT_TRUE(result_loop.has_value());
-    ASSERT_EQ(std::move(result_loop).value().event_type().tag,
-              EventType::Tag::Eof);
+    ASSERT_TRUE(rs::holds_alternative<EventType::Eof>(
+        std::move(result_loop).value().event_type()));
   }
 }
 
@@ -134,7 +136,7 @@ TEST(QuickReaderBindingsTests, WhitespaceInAttributeValues) {
   ResultXmlEvent result = reader.next_event();
   ASSERT_TRUE(result.has_value());
   XmlEvent event = std::move(result).value();
-  ASSERT_EQ(event.event_type().tag, EventType::Tag::Empty);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Empty>(event.event_type()));
   Attributes attrs = event.attrs();
   ResultAttribute attr_result = attrs.next_attribute();
   ASSERT_TRUE(attr_result.has_value());
@@ -161,7 +163,7 @@ TEST(QuickReaderBindingsTests, Namespaces) {
   ResultXmlEvent result1 = reader.next_event();
   ASSERT_TRUE(result1.has_value());
   XmlEvent event1 = std::move(result1).value();
-  ASSERT_EQ(event1.event_type().tag, EventType::Tag::Start);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Start>(event1.event_type()));
   EXPECT_THAT(event1.local_name(), VecU8Is("test"));
   std::optional<rs_std::Vec<uint8_t>> np = event1.namespace_prefix();
   EXPECT_THAT(event1.namespace_prefix(),
@@ -206,14 +208,14 @@ TEST(QuickReaderBindingsTests, Namespaces) {
   ResultXmlEvent result2 = reader.next_event();
   ASSERT_TRUE(result2.has_value());
   XmlEvent event2 = std::move(result2).value();
-  ASSERT_EQ(event2.event_type().tag, EventType::Tag::Text);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Text>(event2.event_type()));
   EXPECT_THAT(event2.content(), VecU8Is("inner"));
 
   // </test>
   ResultXmlEvent result3 = reader.next_event();
   ASSERT_TRUE(result3.has_value());
   XmlEvent event3 = std::move(result3).value();
-  ASSERT_EQ(event3.event_type().tag, EventType::Tag::End);
+  ASSERT_TRUE(rs::holds_alternative<EventType::End>(event3.event_type()));
   EXPECT_TRUE(event3.local_name_valid);
   EXPECT_TRUE(event3.prefix_valid);
   EXPECT_THAT(event3.local_name(), VecU8Is("test"));
@@ -228,7 +230,7 @@ TEST(QuickReaderBindingsTests, Namespaces) {
   ResultXmlEvent result4 = reader.next_event();
   ASSERT_TRUE(result4.has_value());
   XmlEvent event4 = std::move(result4).value();
-  ASSERT_EQ(event4.event_type().tag, EventType::Tag::Eof);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Eof>(event4.event_type()));
 }
 
 TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
@@ -247,7 +249,7 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   ResultXmlEvent result1 = reader.next_event();
   ASSERT_TRUE(result1.has_value());
   XmlEvent event1 = std::move(result1).value();
-  ASSERT_EQ(event1.event_type().tag, EventType::Tag::Start);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Start>(event1.event_type()));
   EXPECT_THAT(event1.local_name(), VecU8Is("test"));
   EXPECT_THAT(event1.namespace_prefix(),
               Optional(VecU8Is(absl::string_view("some", 4))));
@@ -331,14 +333,14 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   ResultXmlEvent result2 = reader.next_event();
   ASSERT_TRUE(result2.has_value());
   XmlEvent event2 = std::move(result2).value();
-  ASSERT_EQ(event2.event_type().tag, EventType::Tag::Text);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Text>(event2.event_type()));
   EXPECT_THAT(event2.content(), VecU8Is("inner"));
 
   // </test>
   ResultXmlEvent result3 = reader.next_event();
   ASSERT_TRUE(result3.has_value());
   XmlEvent event3 = std::move(result3).value();
-  ASSERT_EQ(event3.event_type().tag, EventType::Tag::End);
+  ASSERT_TRUE(rs::holds_alternative<EventType::End>(event3.event_type()));
   EXPECT_TRUE(event3.local_name_valid);
   EXPECT_TRUE(event3.prefix_valid);
   EXPECT_THAT(event3.local_name(), VecU8Is("test"));
@@ -353,7 +355,7 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   ResultXmlEvent result4_final = reader.next_event();
   ASSERT_TRUE(result4_final.has_value());
   XmlEvent event4_final = std::move(result4_final).value();
-  ASSERT_EQ(event4_final.event_type().tag, EventType::Tag::Eof);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Eof>(event4_final.event_type()));
 }
 
 struct Substrings {
@@ -400,7 +402,7 @@ TEST_P(QuickReaderBindingsSubtreeRangeTest, SubtreeRange) {
   ResultXmlEvent result1 = reader.next_event();
   ASSERT_TRUE(result1.has_value());
   XmlEvent event1 = std::move(result1).value();
-  ASSERT_EQ(event1.event_type().tag, EventType::Tag::Start);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Start>(event1.event_type()));
   EXPECT_THAT(event1.local_name(), VecU8Is("outer"));
   auto range_result1 = reader.subtree_range();
   ASSERT_TRUE(range_result1.has_value());
@@ -415,7 +417,7 @@ TEST_P(QuickReaderBindingsSubtreeRangeTest, SubtreeRange) {
   ResultXmlEvent result2 = reader.next_event();
   ASSERT_TRUE(result2.has_value());
   XmlEvent event2 = std::move(result2).value();
-  ASSERT_EQ(event2.event_type().tag, EventType::Tag::Start);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Start>(event2.event_type()));
   EXPECT_THAT(event2.local_name(), VecU8Is("middle"));
   auto range_result2 = reader.subtree_range();
   ASSERT_TRUE(range_result2.has_value());
@@ -430,7 +432,7 @@ TEST_P(QuickReaderBindingsSubtreeRangeTest, SubtreeRange) {
   ResultXmlEvent result3 = reader.next_event();
   ASSERT_TRUE(result3.has_value());
   XmlEvent event3 = std::move(result3).value();
-  ASSERT_EQ(event3.event_type().tag, EventType::Tag::Start);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Start>(event3.event_type()));
   EXPECT_THAT(event3.local_name(), VecU8Is("inner"));
   auto range_result3 = reader.subtree_range();
   ASSERT_TRUE(range_result3.has_value());
@@ -441,13 +443,11 @@ TEST_P(QuickReaderBindingsSubtreeRangeTest, SubtreeRange) {
               IsOkAndHolds(FieldsAre(Eq("X"), Eq("<inner>X</inner>"))));
 
   std::optional<XmlEvent> loop_event;
-  EventType::Tag tag;
   do {
     ResultXmlEvent result = reader.next_event();
     ASSERT_TRUE(result.has_value());
     loop_event = std::move(result).value();
-    tag = loop_event->event_type().tag;
-  } while (tag != EventType::Tag::Empty);
+  } while (!rs::holds_alternative<EventType::Empty>(loop_event->event_type()));
 
   // <empty/>
   EXPECT_THAT(loop_event->local_name(), VecU8Is("empty"));
@@ -476,7 +476,7 @@ TEST(QuickReaderBindingsTests, SubtreeRangeOff) {
   ResultXmlEvent result1 = reader.next_event();
   ASSERT_TRUE(result1.has_value());
   XmlEvent event1 = std::move(result1).value();
-  ASSERT_EQ(event1.event_type().tag, EventType::Tag::Empty);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Empty>(event1.event_type()));
   EXPECT_THAT(event1.local_name(), VecU8Is("a"));
 
   auto range_result = reader.subtree_range();
@@ -488,7 +488,7 @@ TEST(QuickReaderBindingsTests, SubtreeRangeOff) {
   ResultXmlEvent result2 = reader.next_event();
   ASSERT_TRUE(result2.has_value());
   XmlEvent event2 = std::move(result2).value();
-  ASSERT_EQ(event2.event_type().tag, EventType::Tag::Eof);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Eof>(event2.event_type()));
 }
 
 TEST(QuickReaderBindingsTests, Content) {
@@ -503,53 +503,54 @@ TEST(QuickReaderBindingsTests, Content) {
   ResultXmlEvent result1 = reader.next_event();
   ASSERT_TRUE(result1.has_value());
   XmlEvent event1 = std::move(result1).value();
-  ASSERT_EQ(event1.event_type().tag, EventType::Tag::Decl);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Decl>(event1.event_type()));
   EXPECT_THAT(event1.content(), VecU8Is("xml version = '1.0' "));
 
   ResultXmlEvent result2 = reader.next_event();
   ASSERT_TRUE(result2.has_value());
   XmlEvent event2 = std::move(result2).value();
-  ASSERT_EQ(event2.event_type().tag, EventType::Tag::Start);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Start>(event2.event_type()));
 
   ResultXmlEvent result3 = reader.next_event();
   ASSERT_TRUE(result3.has_value());
   XmlEvent event3 = std::move(result3).value();
-  ASSERT_EQ(event3.event_type().tag, EventType::Tag::CData);
+  ASSERT_TRUE(rs::holds_alternative<EventType::CData>(event3.event_type()));
   EXPECT_THAT(event3.content(), VecU8Is(" CDATA section "));
 
   ResultXmlEvent result4 = reader.next_event();
   ASSERT_TRUE(result4.has_value());
   XmlEvent event4 = std::move(result4).value();
-  ASSERT_EQ(event4.event_type().tag, EventType::Tag::Text);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Text>(event4.event_type()));
   EXPECT_THAT(event4.content(), VecU8Is("text"));
 
   ResultXmlEvent result5 = reader.next_event();
   ASSERT_TRUE(result5.has_value());
   XmlEvent event5 = std::move(result5).value();
-  ASSERT_EQ(event5.event_type().tag, EventType::Tag::PI);
+  ASSERT_TRUE(rs::holds_alternative<EventType::PI>(event5.event_type()));
   EXPECT_THAT(event5.content(), VecU8Is("processing instruction >:-<~ "));
 
   ResultXmlEvent result6 = reader.next_event();
   ASSERT_TRUE(result6.has_value());
   XmlEvent event6 = std::move(result6).value();
-  ASSERT_EQ(event6.event_type().tag, EventType::Tag::Comment);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Comment>(event6.event_type()));
   EXPECT_THAT(event6.content(), VecU8Is(" comment "));
 
   ResultXmlEvent result7 = reader.next_event();
   ASSERT_TRUE(result7.has_value());
   XmlEvent event7 = std::move(result7).value();
-  ASSERT_EQ(event7.event_type().tag, EventType::Tag::GeneralRef);
+  ASSERT_TRUE(
+      rs::holds_alternative<EventType::GeneralRef>(event7.event_type()));
   EXPECT_THAT(event7.content(), VecU8Is("myentity"));
 
   ResultXmlEvent result8 = reader.next_event();
   ASSERT_TRUE(result8.has_value());
   XmlEvent event8 = std::move(result8).value();
-  ASSERT_EQ(event8.event_type().tag, EventType::Tag::End);
+  ASSERT_TRUE(rs::holds_alternative<EventType::End>(event8.event_type()));
 
   ResultXmlEvent result9 = reader.next_event();
   ASSERT_TRUE(result9.has_value());
   XmlEvent event9 = std::move(result9).value();
-  ASSERT_EQ(event9.event_type().tag, EventType::Tag::Eof);
+  ASSERT_TRUE(rs::holds_alternative<EventType::Eof>(event9.event_type()));
 }
 
 struct EncodingTestParam {
