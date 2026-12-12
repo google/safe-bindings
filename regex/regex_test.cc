@@ -1256,5 +1256,82 @@ TEST(RegexTest, BracedHexAndOctalInBytesMode) {
   EXPECT_TRUE(r_class->IsMatch("\x99"));
 }
 
+TEST(RegexTest, AngleBracketEscapes) {
+  // Without re2_compatibility, `\<` and `\>` are word boundaries.
+  absl::StatusOr<Regex> r_native = Regex::Compile(R"(\<foo\>)");
+  ASSERT_THAT(r_native, IsOk());
+  EXPECT_TRUE(r_native->IsMatch("foo"));
+  EXPECT_TRUE(r_native->IsMatch("bar foo baz"));
+  EXPECT_THAT(r_native->Find("<foo>")->AsStr(), Eq("foo"));
+  absl::StatusOr<Regex> r_native_mid = Regex::Compile(R"(a\<b)");
+  ASSERT_THAT(r_native_mid, IsOk());
+  EXPECT_FALSE(r_native_mid->IsMatch("a<b"));
+
+  // With re2_compatibility, `\<` and `\>` are literal `<` and `>`.
+  absl::StatusOr<Regex> r_compat =
+      Regex::Compile(R"(\<foo\>)", {.re2_compatibility = true});
+  ASSERT_THAT(r_compat, IsOk());
+  EXPECT_FALSE(r_compat->IsMatch("foo"));
+  EXPECT_THAT(r_compat->Find("<foo>")->AsStr(), Eq("<foo>"));
+
+  absl::StatusOr<Regex> r_mid =
+      Regex::Compile(R"(a\<b)", {.re2_compatibility = true});
+  ASSERT_THAT(r_mid, IsOk());
+  EXPECT_TRUE(r_mid->IsMatch("a<b"));
+  EXPECT_FALSE(r_mid->IsMatch("ab"));
+
+  absl::StatusOr<Regex> r_rep =
+      Regex::Compile(R"(^\<+$)", {.re2_compatibility = true});
+  ASSERT_THAT(r_rep, IsOk());
+  EXPECT_TRUE(r_rep->IsMatch("<<<"));
+
+  absl::StatusOr<Regex> r_bytes = Regex::Compile(
+      R"(\<foo\>)", {.encoding = Encoding::kBytes, .re2_compatibility = true});
+  ASSERT_THAT(r_bytes, IsOk());
+  EXPECT_TRUE(r_bytes->IsMatch("<foo>"));
+  EXPECT_FALSE(r_bytes->IsMatch("foo"));
+}
+
+TEST(RegexTest, Escape) {
+  EXPECT_EQ(Escape(""), "");
+  EXPECT_EQ(Escape("abc123_"), "abc123_");
+  EXPECT_EQ(Escape("<b>"), "<b>");
+  EXPECT_EQ(Escape(R"(a.b+c*d?^$()[]{}|\#&-~)"),
+            R"(a\.b\+c\*d\?\^\$\(\)\[\]\{\}\|\\\#\&\-\~)");
+
+  // Escaped strings match literally in both default and re2_compatibility mode.
+  for (absl::string_view literal :
+       {absl::string_view(""), absl::string_view("<b>"),
+        absl::string_view("<div>"),
+        absl::string_view(R"(a.b+c*d?^$()[]{}|\#&-~)"),
+        absl::string_view("caf\xc3\xa9.com"), absl::string_view("a\0b", 3)}) {
+    std::string escaped = Escape(literal);
+    EXPECT_TRUE(FullMatch(literal, escaped)) << literal;
+    absl::StatusOr<Regex> r_compat = Regex::Compile(
+        escaped, {.add_begin_and_end_anchors = true, .re2_compatibility = true});
+    ASSERT_THAT(r_compat, IsOk()) << literal;
+    EXPECT_TRUE(r_compat->IsMatch(literal)) << literal;
+  }
+  EXPECT_FALSE(PartialMatch("b", Escape("<b>")));
+
+  // Every ASCII character escaped matches only itself.
+  for (int c = 0; c < 128; ++c) {
+    std::string s(1, static_cast<char>(c));
+    std::string other(1, static_cast<char>(c == 'a' ? 'b' : 'a'));
+    std::string escaped = Escape(s);
+    EXPECT_TRUE(FullMatch(s, escaped)) << "char " << c;
+    EXPECT_FALSE(FullMatch(other, escaped)) << "char " << c;
+  }
+
+  // Raw non-UTF-8 bytes can be escaped and compiled in kBytes mode.
+  absl::string_view raw = "\xff.+";
+  absl::StatusOr<Regex> r_bytes =
+      Regex::Compile(Escape(raw), {.encoding = Encoding::kBytes,
+                                   .add_begin_and_end_anchors = true});
+  ASSERT_THAT(r_bytes, IsOk());
+  EXPECT_TRUE(r_bytes->IsMatch(raw));
+  EXPECT_FALSE(r_bytes->IsMatch("\xffxx"));
+}
+
 }  // namespace
 }  // namespace security::regex
