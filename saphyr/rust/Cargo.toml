@@ -10,4 +10,4 @@ doctest = false
 
 [dependencies]
 ordered-float = "5"
-saphyr = "0.0.6"
+saphyr = "0.3"
