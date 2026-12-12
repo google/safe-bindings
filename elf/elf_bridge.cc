@@ -12,7 +12,6 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "support/rs_std/result.h"
 #include "crubit/elf_cpp_bindings.h"
 
 namespace elf_bridge {
