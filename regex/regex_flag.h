@@ -147,7 +147,7 @@ class RegexFlagWithOptions {
   //     absl::string_view p = absl::GetFlag(FLAGS_re).pattern();   // error
   // The `const&&` overload is deliberately NOT deleted, so consuming the view
   // inside the full-expression keeps working:
-  //     LOG(INFO) << absl::GetFlag(FLAGS_re).pattern();            // OK
+  //     ABSL_LOG(INFO) << absl::GetFlag(FLAGS_re).pattern();       // OK
   absl::string_view pattern() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
     if (re_ == nullptr) return "";
     return re_->AsStr();
