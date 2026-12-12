@@ -12,3 +12,6 @@ doctest = false
 bytemuck = "1"
 ndarray = "0.17"
 ndrustfft = "0.6"
+
+[dev-dependencies]
+googletest = "0.14"

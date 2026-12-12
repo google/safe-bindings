@@ -11,3 +11,6 @@ doctest = false
 [dependencies]
 kamadak-exif = "0.6"
 crubit_annotate = "0.1.0"
+
+[dev-dependencies]
+googletest = "0.14"
