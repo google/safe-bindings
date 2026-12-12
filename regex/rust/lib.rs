@@ -703,15 +703,34 @@ impl Regex {
 const DEFAULT_NFA_SIZE_LIMIT: usize = 10 * (1 << 20);
 const DEFAULT_HYBRID_CACHE_CAPACITY: usize = 2 * (1 << 20);
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(s) = source {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    msg
+}
+
+fn format_build_error(err: &meta::BuildError, include_pattern_index: bool) -> Vec<u8> {
+    if !include_pattern_index
+        && let Some(syntax_err) = err.syntax_error()
+    {
+        return syntax_err.to_string().into();
+    }
+    format_error_chain(err).into()
+}
+
 /// An opaque builder for configuring and compiling a `Regex`.
 ///
-/// In this case, we DO use the fact that `pattern` can be none. We need to create a `str` from the
-/// given pattern which, coming from C++, may contain invalid UTF-8. When it happens, we set
-/// `pattern` to `None`, turn all the setters into no-ops, and return a special error for this case
-/// from `build()`.
+/// We need to create a `str` from the given pattern which, coming from C++, may contain invalid
+/// UTF-8. When that happens, we store the error in `pattern`, turn setters into no-ops on the
+/// error path, and return the error from `build()`.
 #[derive(Clone, Debug)]
 pub struct RegexBuilder {
-    pattern: Option<String>,
+    pattern: Result<String, String>,
     metac: meta::Config,
     syntaxc: syntax::Config,
 }
@@ -719,7 +738,7 @@ pub struct RegexBuilder {
 impl Default for RegexBuilder {
     fn default() -> Self {
         Self {
-            pattern: None,
+            pattern: Err("Invalid UTF-8 in pattern".to_string()),
             metac: meta::Config::new()
                 // Cap NFA memory to prevent resource exhaustion on pathological patterns.
                 .nfa_size_limit(Some(DEFAULT_NFA_SIZE_LIMIT))
@@ -740,25 +759,21 @@ impl Default for RegexBuilder {
 
 impl RegexBuilder {
     pub fn new(pattern: &[u8]) -> Self {
-        let s = std::str::from_utf8(pattern);
-        RegexBuilder {
-            pattern: s.ok().map(|str_slice| str_slice.to_string()),
-            ..Default::default()
-        }
+        let pattern = std::str::from_utf8(pattern)
+            .map(|s| s.to_string())
+            .map_err(|err| format!("Invalid UTF-8 in pattern: {err}"));
+        RegexBuilder { pattern, ..Default::default() }
     }
 
     pub fn build(self) -> Result<Regex, Vec<u8>> {
-        if let Some(pattern) = self.pattern {
-            let meta = meta::Builder::new()
-                .configure(self.metac)
-                // Parse in byte-oriented mode to support raw byte slices.
-                .syntax(self.syntaxc.utf8(false))
-                .build(&pattern)
-                .map_err::<Vec<u8>, _>(|err| err.to_string().into())?;
-            Ok(Regex { inner: Some(meta), pattern: Arc::from(pattern.as_str()) })
-        } else {
-            Err("Invalid UTF-8 in pattern".to_string().into())
-        }
+        let pattern = self.pattern.map_err(Vec::<u8>::from)?;
+        let meta = meta::Builder::new()
+            .configure(self.metac)
+            // Parse in byte-oriented mode to support raw byte slices.
+            .syntax(self.syntaxc.utf8(false))
+            .build(&pattern)
+            .map_err(|err| format_build_error(&err, /* include_pattern_index= */ false))?;
+        Ok(Regex { inner: Some(meta), pattern: Arc::from(pattern.as_str()) })
     }
 
     pub fn unicode(&mut self, yes: bool) {
@@ -923,7 +938,7 @@ impl RegexSet {
 /// An opaque builder for configuring and compiling a `RegexSet`.
 #[derive(Clone, Debug)]
 pub struct RegexSetBuilder {
-    patterns: Option<Vec<String>>,
+    patterns: Result<Vec<String>, String>,
     metac: meta::Config,
     syntaxc: syntax::Config,
 }
@@ -931,7 +946,7 @@ pub struct RegexSetBuilder {
 impl Default for RegexSetBuilder {
     fn default() -> Self {
         Self {
-            patterns: None,
+            patterns: Err("Invalid UTF-8 in pattern".to_string()),
             metac: meta::Config::new()
                 // Cap NFA memory to prevent resource exhaustion on pathological patterns.
                 .nfa_size_limit(Some(DEFAULT_NFA_SIZE_LIMIT))
@@ -951,32 +966,36 @@ impl Default for RegexSetBuilder {
 impl RegexSetBuilder {
     pub fn new(patterns: &[&[u8]]) -> Self {
         let mut exprs = Vec::with_capacity(patterns.len());
-        let mut ok = true;
-        for p in patterns {
-            if let Ok(s) = std::str::from_utf8(p) {
-                exprs.push(s.to_string());
-            } else {
-                ok = false;
-                break;
+        let mut invalid = None;
+        for (i, p) in patterns.iter().enumerate() {
+            match std::str::from_utf8(p) {
+                Ok(s) => exprs.push(s.to_string()),
+                Err(err) => {
+                    invalid = Some(format!("error parsing pattern {i}: invalid UTF-8: {err}"));
+                    break;
+                }
             }
         }
-        RegexSetBuilder { patterns: if ok { Some(exprs) } else { None }, ..Default::default() }
+        RegexSetBuilder {
+            patterns: match invalid {
+                Some(err) => Err(err),
+                None => Ok(exprs),
+            },
+            ..Default::default()
+        }
     }
 
     pub fn build(self) -> Result<RegexSet, Vec<u8>> {
-        if let Some(patterns) = self.patterns {
-            let meta = meta::Builder::new()
-                .configure(
-                    self.metac.which_captures(regex_automata::nfa::thompson::WhichCaptures::None),
-                )
-                // Parse in byte-oriented mode to support raw byte slices.
-                .syntax(self.syntaxc.utf8(false))
-                .build_many(&patterns)
-                .map_err::<Vec<u8>, _>(|err| err.to_string().into())?;
-            Ok(RegexSet { inner: Some(meta) })
-        } else {
-            Err("Invalid UTF-8 in pattern".to_string().into())
-        }
+        let patterns = self.patterns.map_err(Vec::<u8>::from)?;
+        let meta = meta::Builder::new()
+            .configure(
+                self.metac.which_captures(regex_automata::nfa::thompson::WhichCaptures::None),
+            )
+            // Parse in byte-oriented mode to support raw byte slices.
+            .syntax(self.syntaxc.utf8(false))
+            .build_many(&patterns)
+            .map_err(|err| format_build_error(&err, /* include_pattern_index= */ true))?;
+        Ok(RegexSet { inner: Some(meta) })
     }
 
     pub fn unicode(&mut self, yes: bool) {
@@ -1351,5 +1370,44 @@ mod tests {
 
         let moved = Regex::default();
         expect_that!(moved.captures_at_start(b"foo:42"), none());
+    }
+
+    #[gtest]
+    fn test_regex_error_messages() {
+        let ast_err = String::from_utf8(Regex::new(br"a\x4").unwrap_err()).unwrap();
+        expect_that!(ast_err, contains_substring("incomplete escape sequence"));
+
+        let hir_err = String::from_utf8(Regex::new(br"\p{Foo}").unwrap_err()).unwrap();
+        expect_that!(hir_err, contains_substring("Unicode property not found"));
+
+        let mut builder = RegexBuilder::new(br"\w");
+        builder.size_limit(45000);
+        let size_err = String::from_utf8(builder.build().unwrap_err()).unwrap();
+        expect_that!(size_err, contains_substring("exceeded limit of 45000"));
+
+        let utf8_err = String::from_utf8(Regex::new(b"\xff").unwrap_err()).unwrap();
+        expect_that!(utf8_err, contains_substring("Invalid UTF-8 in pattern"));
+    }
+
+    #[gtest]
+    fn test_regex_set_error_messages() {
+        let ast_err = String::from_utf8(RegexSet::new(&[b"a", b"b(", b"c"]).unwrap_err()).unwrap();
+        expect_that!(ast_err, contains_substring("pattern 1"));
+        expect_that!(ast_err, contains_substring("unclosed group"));
+
+        let hir_err =
+            String::from_utf8(RegexSet::new(&[b"a", b"b", br"\p{Foo}"]).unwrap_err()).unwrap();
+        expect_that!(hir_err, contains_substring("pattern 2"));
+        expect_that!(hir_err, contains_substring("Unicode property not found"));
+
+        let utf8_err =
+            String::from_utf8(RegexSet::new(&[b"a", b"\xff", b"c"]).unwrap_err()).unwrap();
+        expect_that!(utf8_err, contains_substring("pattern 1"));
+        expect_that!(utf8_err, contains_substring("invalid UTF-8"));
+
+        let mut builder = RegexSetBuilder::new(&[br"\w"]);
+        builder.size_limit(45000);
+        let size_err = String::from_utf8(builder.build().unwrap_err()).unwrap();
+        expect_that!(size_err, contains_substring("exceeded limit of 45000"));
     }
 }
