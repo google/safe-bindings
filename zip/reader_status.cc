@@ -2,7 +2,7 @@
 
 #include <utility>
 
-#include "absl/log/check.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
@@ -27,14 +27,14 @@ constexpr absl::string_view kReaderCallbackFailureUrl =
 }  // namespace
 
 void SetReaderStatus(absl::Status status) {
-  DCHECK(!status.ok()) << "Only a failure is worth recording";
+  ABSL_DCHECK(!status.ok()) << "Only a failure is worth recording";
   ThreadReaderStatus() = std::move(status);
 }
 
 void ClearReaderStatus() { ThreadReaderStatus() = absl::OkStatus(); }
 
 absl::Status MarkReaderCallbackFailure(absl::Status status) {
-  DCHECK(!status.ok()) << "Only a failure can come from a failed callback";
+  ABSL_DCHECK(!status.ok()) << "Only a failure can come from a failed callback";
   status.SetPayload(kReaderCallbackFailureUrl, absl::Cord());
   return status;
 }
