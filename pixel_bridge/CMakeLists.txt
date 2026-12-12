@@ -34,7 +34,7 @@ add_library(pixel_bridge pixel_bridge.cc pixel_bridge.h)
 target_include_directories(pixel_bridge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(pixel_bridge PRIVATE
   rust
-  absl::check
+  absl::absl_check
   absl::status
   absl::statusor
   absl::strings
