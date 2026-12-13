@@ -94,12 +94,13 @@ absl::StatusOr<std::vector<XmlNodeId>> XmlDocument::ParseFragment(
   }
 
   XmlNodeId dummy_node(*res);
-  ASSIGN_OR_RETURN(std::vector<XmlNodeId> children, GetChildren(dummy_node));
+  ABSL_ASSIGN_OR_RETURN(std::vector<XmlNodeId> children,
+                        GetChildren(dummy_node));
 
   for (XmlNodeId child : children) {
-    RETURN_IF_ERROR(DetachNode(child));
+    ABSL_RETURN_IF_ERROR(DetachNode(child));
   }
-  RETURN_IF_ERROR(DeleteNode(dummy_node));
+  ABSL_RETURN_IF_ERROR(DeleteNode(dummy_node));
   return children;
 }
 

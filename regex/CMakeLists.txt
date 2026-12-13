@@ -83,7 +83,7 @@ FetchContent_MakeAvailable(google_benchmark)
 add_library(regex regex.cc regex.h regex_internal.h)
 target_link_libraries(regex PUBLIC
   regex_cpp_bindings
-  absl::check
+  absl::absl_check
   absl::core_headers
   absl::status
   absl::statusor
@@ -106,7 +106,7 @@ target_link_libraries(regex_benchmark PRIVATE
   regex
   re2::re2
   benchmark::benchmark
-  absl::check
+  absl::absl_check
   absl::random_random
   absl::statusor
   absl::strings
