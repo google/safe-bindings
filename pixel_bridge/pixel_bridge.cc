@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "crubit_helpers/string_conversions.h"
-#include "absl/log/check.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
@@ -206,22 +206,22 @@ absl::Status ImageDecoder::ReadSamplesIntoRaw(absl::Span<uint8_t> buffer) && {
 }
 
 absl::Status ImageDecoder::ReadSamplesInto(absl::Span<uint8_t> buffer) && {
-  CHECK_EQ(decoder_.pixel_type().tag,
-           rust::image::PixelType::Tag::U8);
+  ABSL_CHECK_EQ(decoder_.pixel_type().tag,
+                rust::image::PixelType::Tag::U8);
   Format format = GetFormat();
   absl::Status status = ToStatus(std::move(decoder_).read_u8_slice(buffer));
   return status;
 }
 absl::Status ImageDecoder::ReadSamplesInto(absl::Span<uint16_t> buffer) && {
-  CHECK_EQ(decoder_.pixel_type().tag,
-           rust::image::PixelType::Tag::U16);
+  ABSL_CHECK_EQ(decoder_.pixel_type().tag,
+                rust::image::PixelType::Tag::U16);
   Format format = GetFormat();
   absl::Status status = ToStatus(std::move(decoder_).read_u16_slice(buffer));
   return status;
 }
 absl::Status ImageDecoder::ReadSamplesInto(absl::Span<float> buffer) && {
-  CHECK_EQ(decoder_.pixel_type().tag,
-           rust::image::PixelType::Tag::F32);
+  ABSL_CHECK_EQ(decoder_.pixel_type().tag,
+                rust::image::PixelType::Tag::F32);
   Format format = GetFormat();
   absl::Status status = ToStatus(std::move(decoder_).read_f32_slice(buffer));
   return status;

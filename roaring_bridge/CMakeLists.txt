@@ -9,6 +9,7 @@ project(roaring_bridge
   VERSION 0.1.0
   LANGUAGES CXX)
 
+set(CMAKE_SKIP_INSTALL_RULES ON)
 include(FetchContent)
 
 FetchContent_Declare(
@@ -20,15 +21,28 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(Corrosion)
 
-corrosion_experimental_crubit(roaring_bridge)
-corrosion_import_crate(MANIFEST_PATH rust/Cargo.toml)
+FetchContent_Declare(
+  googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG v1.18.0
+  FIND_PACKAGE_ARGS NAMES GTest
+)
+FetchContent_MakeAvailable(googletest)
 
+set(ABSL_BUILD_TEST_HELPERS ON CACHE BOOL "" FORCE)
+set(ABSL_USE_EXTERNAL_GOOGLETEST ON CACHE BOOL "" FORCE)
+set(ABSL_FIND_GOOGLETEST OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
+
+corrosion_experimental_crubit(roaring_bridge)
+corrosion_import_crate(MANIFEST_PATH rust/Cargo.toml)
 
 add_library(roaring_bridge_lib INTERFACE)
 target_include_directories(roaring_bridge_lib INTERFACE
@@ -42,22 +56,8 @@ target_link_libraries(roaring_bridge_lib INTERFACE
 target_link_libraries(roaring_bridge_lib INTERFACE crubit_support)
 add_dependencies(roaring_bridge_lib crubit_support)
 
-# GoogleTest
-FetchContent_Declare(
-  googletest
-  GIT_REPOSITORY https://github.com/google/googletest.git
-  GIT_TAG v1.18.0
-  FIND_PACKAGE_ARGS NAMES GTest
-)
-FetchContent_MakeAvailable(googletest)
-
 enable_testing()
 include(GoogleTest)
-target_include_directories(roaring_bridge_lib INTERFACE
-  "${CMAKE_CURRENT_BINARY_DIR}"
-  "${CMAKE_CURRENT_SOURCE_DIR}"
-  "${CMAKE_CURRENT_SOURCE_DIR}/.."
-)
 
 add_executable(roaring_bridge_cc_test roaring_bridge_cc_test.cc)
 target_include_directories(roaring_bridge_cc_test PRIVATE
@@ -69,4 +69,4 @@ target_link_libraries(roaring_bridge_cc_test PRIVATE
   GTest::gtest_main
   GTest::gmock
 )
-gtest_discover_tests(roaring_bridge_cc_test)
+gtest_discover_tests(roaring_bridge_cc_test TEST_PREFIX "roaring_bridge_cc_test.")

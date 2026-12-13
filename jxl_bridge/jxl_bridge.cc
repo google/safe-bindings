@@ -219,15 +219,16 @@ absl::StatusOr<DecodedImage> DecodeJxl(
   std::vector<uint8_t> pixels(buffer_bytes);
 
   ABSL_ASSIGN_OR_RETURN(const FeedResult result,
-                   decoder.DecodeFrame(remaining, channel_layout, data_type,
-                                       absl::MakeSpan(pixels)));
+                        decoder.DecodeFrame(remaining, channel_layout,
+                                            data_type, absl::MakeSpan(pixels)));
   if (result != FeedResult::Done) {
     return absl::InvalidArgumentError("Failed to decode JXL frame");
   }
 
   // Read the profile only after DecodeFrame: setting the pixel layout can
   // change the decoder's output color profile.
-  ABSL_ASSIGN_OR_RETURN(std::vector<uint8_t> icc_profile, decoder.GetIccProfile());
+  ABSL_ASSIGN_OR_RETURN(std::vector<uint8_t> icc_profile,
+                        decoder.GetIccProfile());
 
   DecodedImage image;
   image.pixels = std::move(pixels);
