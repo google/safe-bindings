@@ -26,6 +26,8 @@ corrosion_import_crate(MANIFEST_PATH rust/Cargo.toml)
 FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
