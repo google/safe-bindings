@@ -19,34 +19,35 @@
 //
 // Example using ElfBytes:
 //
-//   #include "elf_bridge.h"
+//   #include "absl/log/absl_log.h"
 //   #include "absl/status/statusor.h"
+//   #include "elf_bridge.h"
 //
 //   void ProcessElf(absl::string_view elf_data) {
 //     // Assume elf_data is a string containing the ELF file contents.
 //     absl::StatusOr<elf_bridge::ElfBytes> elf_bytes =
 //         elf_bridge::ElfBytes::Parse(elf_data);
 //     if (!elf_bytes.ok()) {
-//       LOG(ERROR) << "Failed to parse ELF file: " << elf_bytes.status();
+//       ABSL_LOG(ERROR) << "Failed to parse ELF file: " << elf_bytes.status();
 //       return;
 //     }
 //
 //     absl::StatusOr<elf_bridge::FileHeader> header =
 //         elf_bytes->GetFileHeader();
 //     if (!header.ok()) {
-//       LOG(ERROR) << "Failed to get file header: " << header.status();
+//       ABSL_LOG(ERROR) << "Failed to get file header: " << header.status();
 //       return;
 //     }
 //
-//     LOG(INFO) << "ELF class: " << header->GetClass();
-//     LOG(INFO) << "ELF entry point: " << header->GetEntry();
+//     ABSL_LOG(INFO) << "ELF class: " << header->GetClass();
+//     ABSL_LOG(INFO) << "ELF entry point: " << header->GetEntry();
 //
 //     absl::StatusOr<elf_bridge::ElfMachine> machine = header->GetMachine();
 //     if (!machine.ok()) {
-//       LOG(ERROR) << "Failed to get machine type: " << machine.status();
+//       ABSL_LOG(ERROR) << "Failed to get machine type: " << machine.status();
 //       return;
 //     }
-//     LOG(INFO) << "Machine: " << *machine;
+//     ABSL_LOG(INFO) << "Machine: " << *machine;
 //   }
 
 #include <cstddef>
