@@ -198,7 +198,7 @@ impl ZipError {
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use googletest::prelude::*;
     use std::io;
 

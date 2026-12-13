@@ -829,7 +829,7 @@ impl FsZipStreamWriter {
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use crate::{BufferedZipArchive, ZipErrorCode};
     use googletest::prelude::*;
 

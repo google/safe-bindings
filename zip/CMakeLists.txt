@@ -9,6 +9,7 @@ project(zip
   VERSION 0.1.0
   LANGUAGES CXX)
 
+set(CMAKE_SKIP_INSTALL_RULES ON)
 include(FetchContent)
 
 FetchContent_Declare(
@@ -26,6 +27,8 @@ corrosion_import_crate(MANIFEST_PATH rust/Cargo.toml)
 FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
@@ -55,3 +58,21 @@ target_link_libraries(zip_write PUBLIC zip_converters zip_file rust absl::status
 
 add_executable(zip_example main.cc)
 target_link_libraries(zip_example PRIVATE rust zip_converters zip_reader zip_file zip_read zip_write absl::statusor absl::strings)
+
+enable_testing()
+
+add_test(NAME zip_example COMMAND zip_example)
+set_tests_properties(zip_example PROPERTIES LABELS example)
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cargo_test_tmp")
+add_test(
+  NAME zip_rust_test
+  COMMAND "${CARGO_EXECUTABLE}" test
+    --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo_test"
+)
+set_tests_properties(
+  zip_rust_test
+  PROPERTIES ENVIRONMENT "TEST_TMPDIR=${CMAKE_CURRENT_BINARY_DIR}/cargo_test_tmp"
+)
