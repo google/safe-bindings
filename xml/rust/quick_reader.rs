@@ -10,7 +10,10 @@ use quick_xml::{
     reader::{NsReader, Reader as PlainReader},
     Error as QuickXmlError,
 };
-use std::{borrow::Cow, io, ops::Deref, str};
+use std::borrow::Cow;
+use std::io;
+use std::ops::Deref;
+use std::str;
 use crate::xml_util::is_valid_ncname;
 use xmlparser::XmlCharExt;
 
@@ -88,16 +91,33 @@ fn normalize_line_endings(mut input: &[u8]) -> Vec<u8> {
 
 /// Appends `input` to `out` with libxml2-compatible attribute whitespace normalization.
 ///
-/// Turns CRLF into a single space and every other ASCII whitespace byte into a space in a single
-/// pass without collapsing runs of spaces.
+/// Turns CRLF into a single space and every other XML whitespace byte (tab, LF and CR; see
+/// https://www.w3.org/TR/xml/#NT-S) into a space in a single pass without collapsing runs of
+/// spaces.
 fn append_normalized_whitespace(out: &mut Vec<u8>, mut input: &[u8]) {
-    while let Some(ws) = input.iter().position(|b| b.is_ascii_whitespace() && *b != b' ') {
+    while let Some(ws) = input.iter().position(is_non_space_xml_whitespace) {
         out.extend_from_slice(&input[..ws]);
         out.push(b' ');
         let rest = &input[ws + 1..];
         input = if input[ws] == b'\r' { rest.strip_prefix(b"\n").unwrap_or(rest) } else { rest };
     }
     out.extend_from_slice(input);
+}
+
+/// Returns whether `byte` is XML whitespace other than a space: a tab, LF or CR.
+fn is_non_space_xml_whitespace(byte: &u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | b'\r')
+}
+
+/// Returns `input` with its whitespace normalized as by `append_normalized_whitespace`. Borrows
+/// `input` when it has no whitespace other than spaces.
+fn normalize_whitespace(input: &[u8]) -> Cow<'_, [u8]> {
+    if !input.iter().any(is_non_space_xml_whitespace) {
+        return Cow::Borrowed(input);
+    }
+    let mut output = Vec::with_capacity(input.len());
+    append_normalized_whitespace(&mut output, input);
+    Cow::Owned(output)
 }
 
 /// Fast byte-level check matching `source.chars().all(|c| c.is_xml_char())`.
@@ -193,18 +213,18 @@ pub struct Attribute {
 }
 
 impl Attribute {
-    fn from_parts(expanded_value: &[u8], decomposed: DecomposedQName<'_>) -> Self {
+    /// Builds an attribute from its normalized value (see `normalize_attribute_value`) and its
+    /// decomposed name.
+    fn from_parts(value: &[u8], decomposed: DecomposedQName<'_>) -> Self {
         let key = decomposed.key;
         let (has_prefix, prefix_len) = match decomposed.prefix {
             Some(prefix) => (true, prefix.len()),
             None => (false, 0),
         };
         debug_assert!(!has_prefix || (prefix_len < key.len() && key[prefix_len] == b':'));
-        let mut buf = Vec::with_capacity(key.len() + expanded_value.len());
+        let mut buf = Vec::with_capacity(key.len() + value.len());
         buf.extend_from_slice(key);
-        // https://www.w3.org/TR/xml/#AVNormalize says to expand entities before normalizing
-        // whitespace.
-        append_normalized_whitespace(&mut buf, expanded_value);
+        buf.extend_from_slice(value);
         Self {
             buf,
             key_len: key.len(),
@@ -323,24 +343,27 @@ fn expand(entity: &[u8]) -> Result<ExpandedEntity, &'static str> {
     }
 }
 
-// Replaces all entity references in `attribute_value` using `expand` (above). If finding entities
-// fails, returns the original attribute value. If the attribute value contains a '<' (signalling an
-// invalid attribute value), returns an error.
-fn expand_entities_in_attribute_value(
-    attribute_value: &[u8],
-) -> Result<Cow<'_, [u8]>, &'static str> {
+/// Normalizes `attribute_value` as https://www.w3.org/TR/xml/#AVNormalize says: whitespace written
+/// as such (including line breaks) becomes spaces (see `normalize_whitespace`), and references are
+/// replaced by what they refer to, which is not normalized, so `&#10;` stays a line break.
+/// References are replaced using `expand` (above). If finding references fails, returns the
+/// original attribute value with its whitespace normalized. If the attribute value contains a '<'
+/// (signalling an invalid attribute value), returns an error.
+fn normalize_attribute_value(attribute_value: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
     // Attribute values must not contain '<' (see https://www.w3.org/TR/xml/#NT-AttValue), so
     // parsing them as XML yields a sequence of Text and GeneralRef events only. This is exactly
-    // what is needed in this function: Text are passed through, entities are expanded.
+    // what is needed in this function: Text is normalized, entities are expanded.
     if attribute_value.contains(&b'<') {
         return Err("Invalid attribute value: contains '<'");
     }
     // Check for early exit to avoid running a nested parser. If there is no `&` in the attribute
     // value, then there are no entities to expand.
     if !attribute_value.contains(&b'&') {
-        return Ok(Cow::Borrowed(attribute_value));
+        return Ok(normalize_whitespace(attribute_value));
     }
-    let mut result = Vec::new();
+    // References are at least as long as what they are replaced by, so `result` never grows past
+    // this capacity.
+    let mut result = Vec::with_capacity(attribute_value.len());
     // `PlainReader` starts in `ParseState::Init`, which strips a single leading UTF-8 BOM
     // (`\u{FEFF}`) as if `attribute_value` were the start of an XML document. Preserve it here.
     let bom = "\u{FEFF}".as_bytes();
@@ -353,15 +376,17 @@ fn expand_entities_in_attribute_value(
         match reader.read_event() {
             Ok(event) => match event {
                 Event::Text(ref bytes_text) => {
-                    result.extend_from_slice(bytes_text.deref().as_bytes());
+                    append_normalized_whitespace(&mut result, bytes_text.deref().as_bytes());
                 }
                 Event::GeneralRef(bytes_ref) => {
                     let entity_name = bytes_ref.deref().as_bytes();
                     let expanded = expand(entity_name)?;
                     let expanded_slice = expanded.as_slice();
                     if expanded_slice.is_empty() {
+                        // Kept as written. quick-xml does not check that it is a valid name, so it
+                        // can contain whitespace (e.g. "&a b;"), which is normalized as text.
                         result.push(b'&');
-                        result.extend_from_slice(entity_name);
+                        append_normalized_whitespace(&mut result, entity_name);
                         result.push(b';');
                     } else {
                         result.extend_from_slice(expanded_slice);
@@ -370,7 +395,7 @@ fn expand_entities_in_attribute_value(
                 Event::Eof => break,
                 _ => {}
             },
-            Err(_) => return Ok(Cow::Borrowed(attribute_value)),
+            Err(_) => return Ok(normalize_whitespace(attribute_value)),
         }
     }
     Ok(Cow::Owned(result))
@@ -404,8 +429,8 @@ impl<'a> Iterator for Attributes<'a> {
             let attr_result = inner.next()?;
             match attr_result {
                 Ok(attr) => {
-                    let expanded = match expand_entities_in_attribute_value(attr.value.as_bytes()) {
-                        Ok(expanded) => expanded,
+                    let value = match normalize_attribute_value(attr.value.as_bytes()) {
+                        Ok(value) => value,
                         Err(err) => return Some(Err(err.into())),
                     };
                     let decomposed = decompose_and_validate(attr.key);
@@ -424,7 +449,7 @@ impl<'a> Iterator for Attributes<'a> {
                             continue;
                         }
                     }
-                    return Some(Ok(Attribute::from_parts(&expanded, decomposed)));
+                    return Some(Ok(Attribute::from_parts(&value, decomposed)));
                 }
                 Err(err) => return Some(Err(err.to_string().into())),
             }
@@ -1124,6 +1149,22 @@ mod tests {
     }
 
     #[gtest]
+    fn test_normalize_whitespace_keeps_character_references() -> Result<()> {
+        let xml = "<a refs='1&#10;2&#13;3&#9;4&#xD;&#xA;5' mixed='\r\n&#10;\t&amp;&#32;x' adjacent='1\r&#10;2&#13;\n3'/>";
+        let mut reader = QuickReader::create(xml).or_fail()?;
+
+        let mut event = reader.next_event().or_fail()?;
+        verify_eq!(event.event_type(), EventType::Empty)?;
+        let mut attrs = event.attrs();
+        for value in ["1\n2\r3\t4\r\n5", " \n & x", "1 \n2\r 3"] {
+            let attribute = attrs.next().or_fail()?.or_fail()?;
+            expect_eq!(attribute.value(), value.as_bytes());
+        }
+        verify_true!(attrs.next().is_none())?;
+        Ok(())
+    }
+
+    #[gtest]
     fn test_tag_name_valid() -> Result<()> {
         let xml = "<nejnezdevětadevadesáteroroznásobovávatelnější:dům><ušomic-žlababa/></nejnezdevětadevadesáteroroznásobovávatelnější:dům>";
         let mut reader = QuickReader::create(xml).unwrap();
@@ -1396,7 +1437,7 @@ mod tests {
 
     #[gtest]
     fn test_entities_in_attributes() -> Result<()> {
-        let xml = "<test valid='&lt;+&#60;+&#x3c;' missingsemicolon='blah&lt' unsupported='&userdefined;' bom='\u{FEFF}&lt;&lt;' doublebom='\u{FEFF}\u{FEFF}&amp;'/>";
+        let xml = "<test valid='&lt;+&#60;+&#x3c;' missingsemicolon='blah&lt' unsupported='&userdefined;' bom='\u{FEFF}&lt;&lt;' doublebom='\u{FEFF}\u{FEFF}&amp;' missingsemicolonwhitespace='1\r\n&#10;\t&lt' unsupportedwhitespace='&foo\r\nbar\t;'/>";
         let mut reader = QuickReader::create(xml).unwrap();
 
         // <test>
@@ -1413,6 +1454,12 @@ mod tests {
             ("unsupported", "&userdefined;"),
             ("bom", "\u{FEFF}<<"),
             ("doublebom", "\u{FEFF}\u{FEFF}&"),
+            // A reference that cannot be parsed: the value is kept as written, with its
+            // whitespace normalized.
+            ("missingsemicolonwhitespace", "1 &#10; &lt"),
+            // An unknown "reference" is kept as written; quick-xml does not check that it is a
+            // valid name, so it can contain whitespace, which is normalized.
+            ("unsupportedwhitespace", "&foo bar ;"),
         ] {
             let opt_attribute = attrs.next();
             verify_true!(opt_attribute.is_some())?;
