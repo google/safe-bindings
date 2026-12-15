@@ -17,14 +17,16 @@
 //   std::vector<std::complex<double>> input = {...};
 //   std::vector<std::complex<double>> output(input.size(), {0, 0});
 //   FftPlan<double, 1> plan({input.size()});
-//   ASSERT_OK(Fft(absl::MakeConstSpan(input), absl::MakeSpan(output), plan));
+//   ABSL_RETURN_IF_ERROR(
+//       Fft(absl::MakeConstSpan(input), absl::MakeSpan(output), plan));
 //
 // 2D example:
 //
 //   std::vector<std::complex<double>> input = {...};
 //   std::vector<std::complex<double>> output(6, {0, 0});
 //   FftPlan<double, 2> plan({2, 3});
-//   ASSERT_OK(Fft(absl::MakeConstSpan(input), absl::MakeSpan(output), plan));
+//   ABSL_RETURN_IF_ERROR(
+//       Fft(absl::MakeConstSpan(input), absl::MakeSpan(output), plan));
 //
 // Transform functions return a status, which can be an error if the input
 // dimensions do not match the plan.
@@ -264,13 +266,15 @@ absl::Status FftR2c(ArrayLayout<const T> input,
   }
   for (size_t i = 0; i < N - 1; ++i) {
     if constexpr (std::is_same_v<T, float>) {
-      ABSL_RETURN_IF_ERROR(internal::ToStatus(rust::fft_f32_inplace(
-          plan.shape_c2c(), out_slice, output.nembed, output.stride,
-          plan.handler_c2c(i), i)));
+      ABSL_RETURN_IF_ERROR(
+          internal::ToStatus(rust::fft_f32_inplace(
+              plan.shape_c2c(), out_slice, output.nembed, output.stride,
+              plan.handler_c2c(i), i)));
     } else {
-      ABSL_RETURN_IF_ERROR(internal::ToStatus(rust::fft_f64_inplace(
-          plan.shape_c2c(), out_slice, output.nembed, output.stride,
-          plan.handler_c2c(i), i)));
+      ABSL_RETURN_IF_ERROR(
+          internal::ToStatus(rust::fft_f64_inplace(
+              plan.shape_c2c(), out_slice, output.nembed, output.stride,
+              plan.handler_c2c(i), i)));
     }
   }
   return absl::OkStatus();
@@ -346,13 +350,15 @@ absl::Status IfftR2c(ArrayLayout<const std::complex<T>> input,
     // Run the rest of the in-place C2C FFTs.
     for (size_t i = 1; i < N - 1; ++i) {
       if constexpr (std::is_same_v<T, float>) {
-        ABSL_RETURN_IF_ERROR(internal::ToStatus(rust::ifft_f32_inplace(
-            plan.shape_c2c(), temp_slice, plan.shape_c2c(), 1,
-            plan.handler_c2c(i), i)));
+        ABSL_RETURN_IF_ERROR(
+            internal::ToStatus(rust::ifft_f32_inplace(
+                plan.shape_c2c(), temp_slice, plan.shape_c2c(), 1,
+                plan.handler_c2c(i), i)));
       } else {
-        ABSL_RETURN_IF_ERROR(internal::ToStatus(rust::ifft_f64_inplace(
-            plan.shape_c2c(), temp_slice, plan.shape_c2c(), 1,
-            plan.handler_c2c(i), i)));
+        ABSL_RETURN_IF_ERROR(
+            internal::ToStatus(rust::ifft_f64_inplace(
+                plan.shape_c2c(), temp_slice, plan.shape_c2c(), 1,
+                plan.handler_c2c(i), i)));
       }
     }
     // Finally, transform axis N-1 (C2R).
@@ -399,13 +405,15 @@ absl::Status IfftR2cUsingInputAsScratch(ArrayLayout<std::complex<T>> input,
   // Run the c2c steps first, then c2r in the last axis.
   for (size_t i = 0; i < N - 1; ++i) {
     if constexpr (std::is_same_v<T, float>) {
-      ABSL_RETURN_IF_ERROR(internal::ToStatus(rust::ifft_f32_inplace(
-          plan.shape_c2c(), in_slice, input.nembed, input.stride,
-          plan.handler_c2c(i), i)));
+      ABSL_RETURN_IF_ERROR(
+          internal::ToStatus(rust::ifft_f32_inplace(
+              plan.shape_c2c(), in_slice, input.nembed, input.stride,
+              plan.handler_c2c(i), i)));
     } else {
-      ABSL_RETURN_IF_ERROR(internal::ToStatus(rust::ifft_f64_inplace(
-          plan.shape_c2c(), in_slice, input.nembed, input.stride,
-          plan.handler_c2c(i), i)));
+      ABSL_RETURN_IF_ERROR(
+          internal::ToStatus(rust::ifft_f64_inplace(
+              plan.shape_c2c(), in_slice, input.nembed, input.stride,
+              plan.handler_c2c(i), i)));
     }
   }
   if constexpr (std::is_same_v<T, float>) {
