@@ -9,6 +9,7 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "support/rs/enum.h"
 #include "converters.h"
 #include "file.h"
 #include "reader_status.h"
@@ -50,7 +51,8 @@ absl::StatusOr<rust::CompressionMethod> ToZipWrapperCompressionMethod(
     CompressionMethod method) {
   rust::CompressionMethod rust_method =
       rust::CompressionMethod::from_i32(static_cast<int32_t>(method));
-  if (rust_method.tag == rust::CompressionMethod::Tag::Unsupported) {
+  if (rs::holds_alternative<rust::CompressionMethod::Unsupported>(
+          rust_method)) {
     return absl::InvalidArgumentError("Invalid CompressionMethod value");
   }
   return rust_method;

@@ -10,6 +10,7 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/slice_ref.h"
 #include "support/rs_std/vec.h"
 #include "converters.h"
@@ -22,19 +23,28 @@ namespace {
 
 absl::StatusOr<CompressionMethod> ToSecurityZipCompressionMethod(
     rust::CompressionMethod rust_method) {
-  switch (rust_method.tag) {
-    case rust::CompressionMethod::Tag::Stored:
-      return CompressionMethod::kStored;
-    case rust::CompressionMethod::Tag::Deflated:
-      return CompressionMethod::kDeflated;
-    case rust::CompressionMethod::Tag::Bzip2:
-      return CompressionMethod::kBzip2;
-    case rust::CompressionMethod::Tag::Lzma:
-      return CompressionMethod::kLzma;
-    case rust::CompressionMethod::Tag::Xz:
-      return CompressionMethod::kXz;
-    case rust::CompressionMethod::Tag::Unsupported:
-      return absl::UnimplementedError("Unsupported compression method");
+  if (rs::holds_alternative<rust::CompressionMethod::Stored>(
+          rust_method)) {
+    return CompressionMethod::kStored;
+  }
+  if (rs::holds_alternative<rust::CompressionMethod::Deflated>(
+          rust_method)) {
+    return CompressionMethod::kDeflated;
+  }
+  if (rs::holds_alternative<rust::CompressionMethod::Bzip2>(
+          rust_method)) {
+    return CompressionMethod::kBzip2;
+  }
+  if (rs::holds_alternative<rust::CompressionMethod::Lzma>(
+          rust_method)) {
+    return CompressionMethod::kLzma;
+  }
+  if (rs::holds_alternative<rust::CompressionMethod::Xz>(rust_method)) {
+    return CompressionMethod::kXz;
+  }
+  if (rs::holds_alternative<rust::CompressionMethod::Unsupported>(
+          rust_method)) {
+    return absl::UnimplementedError("Unsupported compression method");
   }
   return absl::InvalidArgumentError("Unknown compression method");
 }

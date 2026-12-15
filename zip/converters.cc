@@ -7,6 +7,7 @@
 #include "crubit_helpers/string_conversions.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "support/rs/enum.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/unit.h"
 #include "support/rs_std/vec.h"
@@ -22,25 +23,35 @@ std::string FromRustVecU8(const rs::Vec<uint8_t>& vec) {
 }
 
 absl::StatusCode ZipErrorCodeToStatusCode(rust::ZipErrorCode code) {
-  switch (code.tag) {
-    case rust::ZipErrorCode::Tag::InvalidArgument:
-      return absl::StatusCode::kInvalidArgument;
-    case rust::ZipErrorCode::Tag::DeadlineExceeded:
-      return absl::StatusCode::kDeadlineExceeded;
-    case rust::ZipErrorCode::Tag::NotFound:
-      return absl::StatusCode::kNotFound;
-    case rust::ZipErrorCode::Tag::AlreadyExists:
-      return absl::StatusCode::kAlreadyExists;
-    case rust::ZipErrorCode::Tag::PermissionDenied:
-      return absl::StatusCode::kPermissionDenied;
-    case rust::ZipErrorCode::Tag::FailedPrecondition:
-      return absl::StatusCode::kFailedPrecondition;
-    case rust::ZipErrorCode::Tag::OutOfRange:
-      return absl::StatusCode::kOutOfRange;
-    case rust::ZipErrorCode::Tag::Unimplemented:
-      return absl::StatusCode::kUnimplemented;
-    case rust::ZipErrorCode::Tag::Internal:
-      return absl::StatusCode::kInternal;
+  if (rs::holds_alternative<rust::ZipErrorCode::InvalidArgument>(code)) {
+    return absl::StatusCode::kInvalidArgument;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::DeadlineExceeded>(
+          code)) {
+    return absl::StatusCode::kDeadlineExceeded;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::NotFound>(code)) {
+    return absl::StatusCode::kNotFound;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::AlreadyExists>(code)) {
+    return absl::StatusCode::kAlreadyExists;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::PermissionDenied>(
+          code)) {
+    return absl::StatusCode::kPermissionDenied;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::FailedPrecondition>(
+          code)) {
+    return absl::StatusCode::kFailedPrecondition;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::OutOfRange>(code)) {
+    return absl::StatusCode::kOutOfRange;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::Unimplemented>(code)) {
+    return absl::StatusCode::kUnimplemented;
+  }
+  if (rs::holds_alternative<rust::ZipErrorCode::Internal>(code)) {
+    return absl::StatusCode::kInternal;
   }
   return absl::StatusCode::kInternal;
 }
