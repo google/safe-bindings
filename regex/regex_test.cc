@@ -1049,6 +1049,43 @@ TEST(RegexTest, VerticalTabIsSpace) {
   EXPECT_TRUE(posix_compat->IsMatch("\v"));
 }
 
+TEST(RegexTest, Re2CompatSpaceInVerboseMode) {
+  struct Case {
+    absl::string_view pattern;
+    bool verbose;
+    bool negated;
+  };
+  constexpr Case kCases[] = {
+      {.pattern = R"((?x)\s)", .verbose = false, .negated = false},
+      {.pattern = R"((?x)[\s])", .verbose = false, .negated = false},
+      {.pattern = R"((?x)\S)", .verbose = false, .negated = true},
+      {.pattern = R"((?x)[\S])", .verbose = false, .negated = true},
+      {.pattern = R"(\s)", .verbose = true, .negated = false},
+      {.pattern = R"([\s])", .verbose = true, .negated = false},
+      {.pattern = R"(\S)", .verbose = true, .negated = true},
+      {.pattern = R"([\S])", .verbose = true, .negated = true},
+  };
+
+  for (Encoding encoding : {Encoding::kUtf8, Encoding::kBytes}) {
+    SCOPED_TRACE(encoding == Encoding::kUtf8 ? "kUtf8" : "kBytes");
+    for (const Case& test_case : kCases) {
+      SCOPED_TRACE(test_case.pattern);
+      absl::StatusOr<Regex> re =
+          Regex::Compile(test_case.pattern, {.encoding = encoding,
+                                             .verbose = test_case.verbose,
+                                             .re2_compatibility = true});
+      ASSERT_THAT(re, IsOk());
+      EXPECT_EQ(re->IsMatch(" "), !test_case.negated);
+      EXPECT_EQ(re->IsMatch("\t"), !test_case.negated);
+      EXPECT_EQ(re->IsMatch("\n"), !test_case.negated);
+      EXPECT_EQ(re->IsMatch("\f"), !test_case.negated);
+      EXPECT_EQ(re->IsMatch("\r"), !test_case.negated);
+      EXPECT_EQ(re->IsMatch("\v"), test_case.negated);
+      EXPECT_EQ(re->IsMatch("a"), test_case.negated);
+    }
+  }
+}
+
 // RE2 simplifies the non-ASCII dot (.) rune range into byte sequences like
 // `[\xe0-\xef][\x80-\xbf]{2}` without validating overlong encodings. Thus, RE2
 // matches a 3-byte overlong encoding like `\xe0\x80\x80` as a single dot (.).
