@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -23,6 +24,7 @@ auto ToStdVec(const Container& c)
 }
 
 using ::roaring_bridge::RoaringBitmap32;
+using ::roaring_bridge::RoaringBitmap32Cursor;
 using ::roaring_bridge::RoaringBitmap64;
 using ::testing::Optional;
 
@@ -726,6 +728,373 @@ TEST(RoaringBitmap32Test, CopyRunsFromMergesFullContainers) {
             1);
   EXPECT_EQ(mins, (std::vector<uint32_t>{0, 42}));
   EXPECT_EQ(maxes, (std::vector<uint32_t>{UINT32_MAX, 42}));
+}
+
+TEST(RoaringBitmap32Test, CopyRunsFromMergesWhenBufferFull) {
+  // Key 0 (array) ends at 65535 -> Key 1 (bitmap) spans 0..200 and ends at
+  // 65535 -> Key 2 (full run) spans 0..65535 -> Key 3 (array) starts at 0..4
+  // and ends at 65535 -> Key 4 (array) starts at 1 (no merge).
+  RoaringBitmap32 bm;
+  bm.InsertMany(std::vector<uint32_t>{10, 65534, 65535});
+  bm.InsertRange(uint32_t{1} << 16, (uint32_t{1} << 16) + 201);
+  for (uint32_t value = (uint32_t{1} << 16) + 300;
+       value < (uint32_t{1} << 16) + 20000; value += 2) {
+    bm.Insert(value);
+  }
+  bm.InsertRange((uint32_t{1} << 16) + 65500, uint32_t{2} << 16);
+  bm.RemoveRunCompression();
+
+  RoaringBitmap32 full_run;
+  full_run.InsertRange(uint32_t{2} << 16, uint32_t{3} << 16);
+  full_run.Optimize();
+  bm |= full_run;
+
+  bm.InsertRange(uint32_t{3} << 16, (uint32_t{3} << 16) + 5);
+  bm.Insert((uint32_t{3} << 16) + 65535);
+  bm.Insert((uint32_t{4} << 16) + 1);
+
+  // Buffer capacity 2 fills on the run starting at 65534, which must still
+  // merge into Key 1's 0..200 prefix even though the buffer is already full.
+  std::vector<uint32_t> mins(2, 42);
+  std::vector<uint32_t> maxes(2, 42);
+  ASSERT_EQ(bm.CopyRunsFrom(0, absl::MakeSpan(mins), absl::MakeSpan(maxes)), 2);
+  EXPECT_EQ(mins, (std::vector<uint32_t>{10, 65534}));
+  EXPECT_EQ(maxes, (std::vector<uint32_t>{10, (uint32_t{1} << 16) + 200}));
+
+  // Starting at Key 1's trailing run with capacity 1 merges through the full
+  // run container (Key 2) into Key 3's 0..4 prefix.
+  std::vector<uint32_t> one_min(1, 42);
+  std::vector<uint32_t> one_max(1, 42);
+  ASSERT_EQ(bm.CopyRunsFrom((uint32_t{1} << 16) + 65500,
+                            absl::MakeSpan(one_min), absl::MakeSpan(one_max)),
+            1);
+  EXPECT_EQ(one_min, (std::vector<uint32_t>{(uint32_t{1} << 16) + 65500}));
+  EXPECT_EQ(one_max, (std::vector<uint32_t>{(uint32_t{3} << 16) + 4}));
+
+  // Capacity 1 on Key 3's trailing 65535 must NOT merge with Key 4 starting at
+  // 1 and must stop without overwriting past capacity.
+  ASSERT_EQ(bm.CopyRunsFrom((uint32_t{3} << 16) + 65535,
+                            absl::MakeSpan(one_min), absl::MakeSpan(one_max)),
+            1);
+  EXPECT_EQ(one_min, (std::vector<uint32_t>{(uint32_t{3} << 16) + 65535}));
+  EXPECT_EQ(one_max, (std::vector<uint32_t>{(uint32_t{3} << 16) + 65535}));
+}
+
+TEST(RoaringBitmap32Test, CursorReadManyBasicAndRollback) {
+  static_assert(std::is_trivially_copyable_v<RoaringBitmap32Cursor>);
+  static_assert(sizeof(RoaringBitmap32Cursor) <= 16);
+
+  RoaringBitmap32 empty;
+  RoaringBitmap32Cursor empty_cursor;
+  EXPECT_FALSE(empty_cursor.IsFinished());
+  std::vector<uint32_t> buffer(8, 42);
+  EXPECT_EQ(empty.ReadMany(empty_cursor, absl::MakeSpan(buffer)), 0);
+  EXPECT_TRUE(empty_cursor.IsFinished());
+  EXPECT_EQ(buffer, std::vector<uint32_t>(8, 42));
+
+  RoaringBitmap32 bm;
+  bm.InsertRange(100, 228);  // 128 values: exact multiple of batch size 64.
+  bm.Insert(UINT32_MAX);
+
+  // Empty buffer is a no-op and does not mark cursor finished.
+  RoaringBitmap32Cursor cursor;
+  std::vector<uint32_t> empty_buffer;
+  EXPECT_EQ(bm.ReadMany(cursor, absl::MakeSpan(empty_buffer)), 0);
+  EXPECT_FALSE(cursor.IsFinished());
+
+  // First 64 values.
+  std::vector<uint32_t> batch(64, 42);
+  ASSERT_EQ(bm.ReadMany(cursor, absl::MakeSpan(batch)), 64);
+  EXPECT_FALSE(cursor.IsFinished());
+  std::vector<uint32_t> expected(64);
+  std::iota(expected.begin(), expected.end(), 100);
+  EXPECT_EQ(batch, expected);
+
+  // Save cursor for rollback, advance twice, then replay from the saved copy.
+  RoaringBitmap32Cursor saved = cursor;
+  std::vector<uint32_t> second_a(64, 42);
+  ASSERT_EQ(bm.ReadMany(cursor, absl::MakeSpan(second_a)), 64);
+  std::vector<uint32_t> tail_a(64, 42);
+  ASSERT_EQ(bm.ReadMany(cursor, absl::MakeSpan(tail_a)), 1);
+  EXPECT_EQ(tail_a[0], UINT32_MAX);
+  EXPECT_EQ(tail_a[1], 42);
+  EXPECT_TRUE(cursor.IsFinished());
+  EXPECT_EQ(bm.ReadMany(cursor, absl::MakeSpan(tail_a)), 0);
+
+  RoaringBitmap32Cursor rollback = saved;
+  std::vector<uint32_t> second_b(64, 99);
+  ASSERT_EQ(bm.ReadMany(rollback, absl::MakeSpan(second_b)), 64);
+  EXPECT_EQ(second_b, second_a);
+  std::vector<uint32_t> tail_b(64, 42);
+  ASSERT_EQ(bm.ReadMany(rollback, absl::MakeSpan(tail_b)), 1);
+  EXPECT_EQ(tail_b, tail_a);
+  EXPECT_TRUE(rollback.IsFinished());
+
+  // Cursor::At(UINT32_MAX) reads UINT32_MAX once and finishes without wrapping.
+  RoaringBitmap32Cursor max_cursor = RoaringBitmap32Cursor::At(UINT32_MAX);
+  std::vector<uint32_t> one(1, 42);
+  ASSERT_EQ(bm.ReadMany(max_cursor, absl::MakeSpan(one)), 1);
+  EXPECT_EQ(one[0], UINT32_MAX);
+  EXPECT_TRUE(max_cursor.IsFinished());
+  EXPECT_EQ(bm.ReadMany(max_cursor, absl::MakeSpan(one)), 0);
+  EXPECT_TRUE(max_cursor.IsFinished());
+}
+
+TEST(RoaringBitmap32Test, CursorReadManyEveryContainerTypeAndBatchSizes) {
+  RoaringBitmap32 bm;
+
+  // Array container (key 0).
+  bm.InsertMany(std::vector<uint32_t>{0, 1, 5, 9, 1000, 65535});
+
+  // Partial run container (key 2).
+  bm.InsertRange((uint32_t{2} << 16) + 10, (uint32_t{2} << 16) + 5000);
+
+  // Bitmap container (key 3): every even value.
+  for (uint32_t value = uint32_t{3} << 16; value < (uint32_t{4} << 16);
+       value += 2) {
+    bm.Insert(value);
+  }
+  bm.Insert(UINT32_MAX);
+  bm.Optimize();
+
+  std::vector<uint32_t> expected;
+  for (const uint32_t value : bm) {
+    expected.push_back(value);
+  }
+
+  for (const size_t batch_size : {size_t{1}, size_t{3}, size_t{7}, size_t{63},
+                                  size_t{64}, size_t{65}, size_t{256}}) {
+    RoaringBitmap32Cursor cursor;
+    std::vector<uint32_t> buffer(batch_size);
+    std::vector<uint32_t> collected;
+    collected.reserve(expected.size());
+    while (true) {
+      const size_t count = bm.ReadMany(cursor, absl::MakeSpan(buffer));
+      if (count == 0) {
+        break;
+      }
+      collected.insert(collected.end(), buffer.begin(), buffer.begin() + count);
+    }
+    EXPECT_TRUE(cursor.IsFinished());
+    EXPECT_EQ(collected, expected);
+  }
+
+  // Starting from various offsets via RoaringBitmap32Cursor::At.
+  for (const uint32_t start :
+       {uint32_t{0}, uint32_t{6}, uint32_t{65535}, (uint32_t{2} << 16) + 100,
+        (uint32_t{3} << 16) + 129, UINT32_MAX}) {
+    RoaringBitmap32Cursor cursor = RoaringBitmap32Cursor::At(start);
+    std::vector<uint32_t> buffer(64);
+    std::vector<uint32_t> collected;
+    while (true) {
+      const size_t count = bm.ReadMany(cursor, absl::MakeSpan(buffer));
+      if (count == 0) {
+        break;
+      }
+      collected.insert(collected.end(), buffer.begin(), buffer.begin() + count);
+    }
+    auto it = std::lower_bound(expected.begin(), expected.end(), start);
+    EXPECT_EQ(collected, std::vector<uint32_t>(it, expected.end()));
+  }
+}
+
+TEST(RoaringBitmap32Test, CursorReadManyAfterMutationAndCrossBitmap) {
+  RoaringBitmap32 bm;
+  for (uint32_t key = 0; key < 4; ++key) {
+    for (uint32_t i = 0; i < 200; i += 2) {
+      bm.Insert((key << 16) + i);
+    }
+  }
+  RoaringBitmap32Cursor cursor;
+  std::vector<uint32_t> buffer(32);
+  ASSERT_EQ(bm.ReadMany(cursor, absl::MakeSpan(buffer)), 32);
+  uint32_t last_read = buffer[31];
+
+  // Mutate container 0 in place before the cursor position so the array
+  // sub-index hint shifts both upward and downward while container 0 remains.
+  bm.InsertMany(std::vector<uint32_t>{1, 3, 5});
+  bm.Remove(10);
+  std::vector<uint32_t> mid(16);
+  ASSERT_EQ(bm.ReadMany(cursor, absl::MakeSpan(mid)), 16);
+  std::vector<uint32_t> expected_mid;
+  for (const uint32_t value : bm) {
+    if (value > last_read) {
+      expected_mid.push_back(value);
+      if (expected_mid.size() == mid.size()) {
+        break;
+      }
+    }
+  }
+  EXPECT_EQ(mid, expected_mid);
+  last_read = mid.back();
+
+  bm.RemoveRange(0, 40);
+  ASSERT_EQ(bm.ReadMany(cursor, absl::MakeSpan(mid)), 16);
+  expected_mid.clear();
+  for (const uint32_t value : bm) {
+    if (value > last_read) {
+      expected_mid.push_back(value);
+      if (expected_mid.size() == mid.size()) {
+        break;
+      }
+    }
+  }
+  EXPECT_EQ(mid, expected_mid);
+  last_read = mid.back();
+
+  // Mutate bitmap: drop container 0 and insert a value in container 2.
+  bm.RemoveRange(0, uint32_t{1} << 16);
+  bm.Insert((uint32_t{2} << 16) + 1);
+
+  std::vector<uint32_t> rest;
+  while (true) {
+    const size_t count = bm.ReadMany(cursor, absl::MakeSpan(buffer));
+    if (count == 0) {
+      break;
+    }
+    rest.insert(rest.end(), buffer.begin(), buffer.begin() + count);
+  }
+
+  std::vector<uint32_t> expected;
+  for (const uint32_t value : bm) {
+    if (value > last_read) {
+      expected.push_back(value);
+    }
+  }
+  EXPECT_EQ(rest, expected);
+
+  // Mutate a run container in place before the cursor so the run sub-index
+  // shifts both upward (splitting an earlier run) and downward (removing it).
+  RoaringBitmap32 run_bm;
+  run_bm.InsertRange(0, 100);
+  run_bm.InsertRange(200, 300);
+  run_bm.InsertRange(400, 500);
+  run_bm.Optimize();
+  RoaringBitmap32Cursor run_cursor;
+  std::vector<uint32_t> run_head(150);
+  ASSERT_EQ(run_bm.ReadMany(run_cursor, absl::MakeSpan(run_head)), 150);
+  ASSERT_EQ(run_head.back(), 249u);
+
+  run_bm.Remove(50);
+  run_bm.Optimize();
+  std::vector<uint32_t> run_mid(20);
+  ASSERT_EQ(run_bm.ReadMany(run_cursor, absl::MakeSpan(run_mid)), 20);
+  std::vector<uint32_t> expected_run_mid(20);
+  std::iota(expected_run_mid.begin(), expected_run_mid.end(), 250);
+  EXPECT_EQ(run_mid, expected_run_mid);
+
+  run_bm.RemoveRange(0, 100);
+  run_bm.Optimize();
+  std::vector<uint32_t> run_tail;
+  while (true) {
+    const size_t count = run_bm.ReadMany(run_cursor, absl::MakeSpan(buffer));
+    if (count == 0) {
+      break;
+    }
+    run_tail.insert(run_tail.end(), buffer.begin(), buffer.begin() + count);
+  }
+  EXPECT_TRUE(run_cursor.IsFinished());
+  std::vector<uint32_t> expected_run_tail;
+  for (const uint32_t value : run_bm) {
+    if (value > 269) {
+      expected_run_tail.push_back(value);
+    }
+  }
+  EXPECT_EQ(run_tail, expected_run_tail);
+
+  // Reusing a cursor against an unrelated smaller bitmap is memory-safe.
+  RoaringBitmap32Cursor active;
+  ASSERT_GT(bm.ReadMany(active, absl::MakeSpan(buffer)), 0u);
+  RoaringBitmap32 tiny;
+  tiny.Insert(UINT32_MAX);
+  ASSERT_EQ(tiny.ReadMany(active, absl::MakeSpan(buffer)), 1);
+  EXPECT_EQ(buffer[0], UINT32_MAX);
+}
+
+TEST(RoaringBitmap32Test, AddOffsetAllStoreTypesAndMerges) {
+  // Key 0: Array, Key 1: Bitmap, Key 2: Run.
+  RoaringBitmap32 bm;
+  for (uint32_t i = 0; i < 2000; i += 3) {
+    bm.Insert(i);
+  }
+  for (uint32_t i = 0; i < 65536; i += 2) {
+    bm.Insert((uint32_t{1} << 16) + i);
+  }
+  bm.RemoveRunCompression();
+
+  RoaringBitmap32 run_part;
+  run_part.InsertRange((uint32_t{2} << 16) + 100, (uint32_t{2} << 16) + 10000);
+  run_part.InsertRange((uint32_t{2} << 16) + 60000, uint32_t{3} << 16);
+  run_part.Optimize();
+  bm |= run_part;
+
+  const std::vector<uint32_t> original = ToStdVec(bm.ToVec());
+  for (const int64_t offset :
+       {int64_t{-65536}, int64_t{-1000}, int64_t{-64}, int64_t{-1}, int64_t{0},
+        int64_t{1}, int64_t{64}, int64_t{1000}, int64_t{65536}}) {
+    std::vector<uint32_t> expected;
+    for (const uint32_t value : original) {
+      const int64_t shifted = static_cast<int64_t>(value) + offset;
+      if (shifted >= 0 && shifted <= UINT32_MAX) {
+        expected.push_back(static_cast<uint32_t>(shifted));
+      }
+    }
+    RoaringBitmap32 shifted = bm.AddOffset(offset);
+    EXPECT_EQ(shifted.len(), expected.size());
+    EXPECT_EQ(ToStdVec(shifted.ToVec()), expected);
+  }
+}
+
+TEST(RoaringBitmap32Test, BitAndAllStoreCombinations) {
+  // Build one container each of Array, Bitmap, Run (single & many), and Full.
+  RoaringBitmap32 arr_a;
+  for (uint32_t i = 0; i < 1500; ++i) {
+    arr_a.Insert(i * 15);
+  }
+  RoaringBitmap32 arr_b;
+  for (uint32_t i = 0; i < 1500; ++i) {
+    arr_b.Insert(i * 10);
+  }
+  RoaringBitmap32 bm_even;
+  for (uint32_t i = 0; i < 65536; i += 2) {
+    bm_even.Insert(i);
+  }
+  RoaringBitmap32 bm_sparse_overlap;
+  for (uint32_t i = 1; i < 65536; i += 14) {
+    bm_sparse_overlap.Insert(i);
+  }
+  for (uint32_t i = 0; i < 2000; ++i) {
+    bm_sparse_overlap.Insert(i * 2);
+  }
+  RoaringBitmap32 run_many;
+  for (uint32_t i = 0; i < 80; ++i) {
+    run_many.InsertRange(i * 600, i * 600 + 250);
+  }
+  run_many.Optimize();
+  RoaringBitmap32 run_single;
+  run_single.InsertRange(5000, 40000);
+  run_single.Optimize();
+
+  std::vector<RoaringBitmap32> containers = {
+      arr_a, arr_b, bm_even, bm_sparse_overlap, run_many, run_single};
+  std::vector<std::vector<uint32_t>> vecs;
+  vecs.reserve(containers.size());
+  for (const RoaringBitmap32& c : containers) {
+    vecs.push_back(ToStdVec(c.ToVec()));
+  }
+
+  for (size_t i = 0; i < containers.size(); ++i) {
+    for (size_t j = 0; j < containers.size(); ++j) {
+      std::vector<uint32_t> expected;
+      std::set_intersection(vecs[i].begin(), vecs[i].end(), vecs[j].begin(),
+                            vecs[j].end(), std::back_inserter(expected));
+      RoaringBitmap32 out = containers[i] & containers[j];
+      EXPECT_EQ(ToStdVec(out.ToVec()), expected);
+      RoaringBitmap32 in_place(containers[i]);
+      in_place &= containers[j];
+      EXPECT_EQ(ToStdVec(in_place.ToVec()), expected);
+    }
+  }
 }
 
 TEST(RoaringBitmap64Test, AddOffsetLargeValues) {
