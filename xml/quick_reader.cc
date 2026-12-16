@@ -139,6 +139,7 @@ rust::ReaderConfig ToRustConfig(const QuickReader::Config& config) {
   result.ignore_namespaces = config.ignore_namespaces;
   result.expand_empty_elements = config.expand_empty_elements;
   result.yield_xmlns_attributes = config.yield_xmlns_attributes;
+  result.reject_malformed_markup = config.reject_malformed_markup;
   // LINT.ThenChange(
   //     rust/quick_reader.rs:ReaderConfig,
   //     quick_reader.h:ReaderConfig

@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::io;
 use std::ops::Deref;
 use std::str;
-use crate::xml_util::is_valid_ncname;
+use crate::xml_util::{is_valid_name, is_valid_ncname};
 use xmlparser::XmlCharExt;
 
 #[repr(C)]
@@ -343,13 +343,30 @@ fn expand(entity: &[u8]) -> Result<ExpandedEntity, &'static str> {
     }
 }
 
+/// Expands the reference named `name` using `expand` (above). A reference that `expand` does not
+/// know expands to nothing, but its name must still be valid
+/// (https://www.w3.org/TR/xml/#NT-EntityRef), which quick-xml does not check.
+fn expand_reference(name: &str) -> Result<ExpandedEntity, &'static str> {
+    let expanded = expand(name.as_bytes())?;
+    if expanded.as_slice().is_empty() && !is_valid_name(name) {
+        return Err("Invalid reference name");
+    }
+    Ok(expanded)
+}
+
 /// Normalizes `attribute_value` as https://www.w3.org/TR/xml/#AVNormalize says: whitespace written
 /// as such (including line breaks) becomes spaces (see `normalize_whitespace`), and references are
 /// replaced by what they refer to, which is not normalized, so `&#10;` stays a line break.
-/// References are replaced using `expand` (above). If finding references fails, returns the
-/// original attribute value with its whitespace normalized. If the attribute value contains a '<'
-/// (signalling an invalid attribute value), returns an error.
-fn normalize_attribute_value(attribute_value: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+/// References are replaced using `expand` (above). If the attribute value contains a '<'
+/// (https://www.w3.org/TR/xml/#NT-AttValue), returns an error. If it contains a reference that is
+/// malformed (e.g. an unescaped '&' in "a&b") or whose name is not valid (e.g. "&a b;"), returns an
+/// error if `reject_malformed_markup` is set, and otherwise the value as written, with its
+/// whitespace normalized (for a malformed reference) or with the reference kept as written (for an
+/// invalid name).
+fn normalize_attribute_value(
+    attribute_value: &[u8],
+    reject_malformed_markup: bool,
+) -> Result<Cow<'_, [u8]>, &'static str> {
     // Attribute values must not contain '<' (see https://www.w3.org/TR/xml/#NT-AttValue), so
     // parsing them as XML yields a sequence of Text and GeneralRef events only. This is exactly
     // what is needed in this function: Text is normalized, entities are expanded.
@@ -379,14 +396,19 @@ fn normalize_attribute_value(attribute_value: &[u8]) -> Result<Cow<'_, [u8]>, &'
                     append_normalized_whitespace(&mut result, bytes_text.deref().as_bytes());
                 }
                 Event::GeneralRef(bytes_ref) => {
-                    let entity_name = bytes_ref.deref().as_bytes();
-                    let expanded = expand(entity_name)?;
+                    let name: &str = bytes_ref.deref();
+                    let expanded = if reject_malformed_markup {
+                        expand_reference(name)?
+                    } else {
+                        expand(name.as_bytes())?
+                    };
                     let expanded_slice = expanded.as_slice();
                     if expanded_slice.is_empty() {
-                        // Kept as written. quick-xml does not check that it is a valid name, so it
-                        // can contain whitespace (e.g. "&a b;"), which is normalized as text.
+                        // Kept as written. Unless `reject_malformed_markup` is set, the name is not
+                        // checked, so it can contain whitespace (e.g. "&a b;"), which is normalized
+                        // as text.
                         result.push(b'&');
-                        append_normalized_whitespace(&mut result, entity_name);
+                        append_normalized_whitespace(&mut result, name.as_bytes());
                         result.push(b';');
                     } else {
                         result.extend_from_slice(expanded_slice);
@@ -395,10 +417,52 @@ fn normalize_attribute_value(attribute_value: &[u8]) -> Result<Cow<'_, [u8]>, &'
                 Event::Eof => break,
                 _ => {}
             },
+            Err(_) if reject_malformed_markup => {
+                return Err("Malformed reference in attribute value")
+            }
             Err(_) => return Ok(normalize_whitespace(attribute_value)),
         }
     }
     Ok(Cow::Owned(result))
+}
+
+/// Whether `attributes` (the part of a start tag after its name) is a well-formed sequence of
+/// attributes (https://www.w3.org/TR/xml/#NT-STag): each one preceded by whitespace, with a name
+/// that is a valid XML `Name`, then '=' with optional whitespace around it, then a quoted value.
+/// quick-xml checks less: e.g. it accepts `<a x="1"y="2"/>`, or names such as `1x` or `x'`. As in
+/// quick-xml, a name ends at '=' or whitespace, and a value ends at the next matching quote, so a
+/// quote in a name cannot hide what follows it. The values themselves are checked when the
+/// attributes are read (see `normalize_attribute_value`).
+fn attributes_well_formed(attributes: &str) -> bool {
+    let is_whitespace = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let mut rest = attributes;
+    loop {
+        let attribute = rest.trim_start_matches(is_whitespace);
+        if attribute.is_empty() {
+            return true;
+        }
+        if attribute.len() == rest.len() {
+            // No whitespace before the attribute.
+            return false;
+        }
+        let name_end = attribute.find(|c| c == '=' || is_whitespace(c)).unwrap_or(attribute.len());
+        let (name, after_name) = attribute.split_at(name_end);
+        if !is_valid_name(name) {
+            return false;
+        }
+        let Some(after_eq) = after_name.trim_start_matches(is_whitespace).strip_prefix('=') else {
+            return false;
+        };
+        let quoted = after_eq.trim_start_matches(is_whitespace);
+        let Some(quote) = quoted.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            return false;
+        };
+        let value_and_rest = &quoted[1..];
+        let Some(value_len) = value_and_rest.find(quote) else {
+            return false;
+        };
+        rest = &value_and_rest[value_len + 1..];
+    }
 }
 
 /// [Attributes] wraps `QuickAttributes` to allow bridging into C++.
@@ -409,6 +473,7 @@ pub struct Attributes<'a> {
     inner: Option<QuickAttributes<'a>>,
     resolving_namespaces: bool,
     yield_xmlns_attributes: bool,
+    reject_malformed_markup: bool,
 }
 
 impl<'a> Attributes<'a> {
@@ -429,7 +494,10 @@ impl<'a> Iterator for Attributes<'a> {
             let attr_result = inner.next()?;
             match attr_result {
                 Ok(attr) => {
-                    let value = match normalize_attribute_value(attr.value.as_bytes()) {
+                    let value = match normalize_attribute_value(
+                        attr.value.as_bytes(),
+                        self.reject_malformed_markup,
+                    ) {
                         Ok(value) => value,
                         Err(err) => return Some(Err(err.into())),
                     };
@@ -485,6 +553,7 @@ pub struct XmlEvent<'a> {
     event: Event<'a>,
     resolving_namespaces: bool,
     yield_xmlns_attributes: bool,
+    reject_malformed_markup: bool,
     // Captures whether the namespace and local name are valid XML Names. These are only set for
     // Start, Empty and End events.
     pub local_name_valid: bool,
@@ -502,6 +571,7 @@ impl<'a> Default for XmlEvent<'a> {
             event: Event::Eof,
             resolving_namespaces: false,
             yield_xmlns_attributes: false,
+            reject_malformed_markup: false,
             local_name_valid: false,
             prefix_valid: false,
             expanded_entity: ExpandedEntity::EMPTY,
@@ -596,11 +666,13 @@ impl<'a> XmlEvent<'a> {
                 inner: Some(bytes_start.attributes().clone()),
                 resolving_namespaces: self.resolving_namespaces,
                 yield_xmlns_attributes: self.yield_xmlns_attributes,
+                reject_malformed_markup: self.reject_malformed_markup,
             },
             _ => Attributes {
                 inner: None,
                 resolving_namespaces: false,
                 yield_xmlns_attributes: false,
+                reject_malformed_markup: false,
             },
         }
     }
@@ -623,6 +695,12 @@ pub struct ReaderConfig {
     /// If true, the `QuickReader` will always yield `xmlns` declarations as attributes. This
     /// happens anyway if `ignore_namespaces` is `true`. Default = false.
     pub yield_xmlns_attributes: bool,
+    /// If true, the `QuickReader` will reject markup that is not well-formed
+    /// (https://www.w3.org/TR/xml/#dt-wellformed) but that quick-xml accepts, as expat does, e.g.
+    /// an unescaped '&' in an attribute value, "]]>" in text, "--" in a comment, or an element or
+    /// attribute name that is not a valid XML `Name` (see `next_event` and
+    /// `normalize_attribute_value`). Default = false, which keeps such markup as written.
+    pub reject_malformed_markup: bool,
 }
 // LINT.ThenChange(
 //     ../quick_reader.h:ReaderConfig,
@@ -636,6 +714,7 @@ impl Default for ReaderConfig {
             ignore_namespaces: false,
             expand_empty_elements: false,
             yield_xmlns_attributes: false,
+            reject_malformed_markup: false,
         }
     }
 }
@@ -713,6 +792,8 @@ pub struct QuickReader<'a> {
     start_event_count: usize,                   /* how many start and empty events have been
                                                  * parsed so far */
     yield_xmlns_attributes: bool,
+    // See `ReaderConfig::reject_malformed_markup`.
+    reject_malformed_markup: bool,
     // quick-xml skips a leading byte order mark without counting it in its positions, so this is
     // added to them to get offsets into the input.
     bom_len: usize,
@@ -730,6 +811,7 @@ impl<'a> Default for QuickReader<'a> {
             ranges: None,
             start_event_count: 0,
             yield_xmlns_attributes: false,
+            reject_malformed_markup: false,
             bom_len: 0,
             last_event_span: Span::default(),
             last_error_position: 0,
@@ -814,10 +896,14 @@ impl<'a> QuickReader<'a> {
         let reader = if config.ignore_namespaces {
             let mut plain_reader = PlainReader::from_str(source);
             plain_reader.config_mut().expand_empty_elements = config.expand_empty_elements;
+            // Rejects "--" in a comment, or a comment ending with '-'
+            // (https://www.w3.org/TR/xml/#NT-Comment).
+            plain_reader.config_mut().check_comments = config.reject_malformed_markup;
             Reader::Plain(plain_reader)
         } else {
             let mut ns_reader = NsReader::from_str(source);
             ns_reader.config_mut().expand_empty_elements = config.expand_empty_elements;
+            ns_reader.config_mut().check_comments = config.reject_malformed_markup;
             Reader::Ns(ns_reader)
         };
         Ok(Self {
@@ -825,6 +911,7 @@ impl<'a> QuickReader<'a> {
             ranges,
             start_event_count: 0,
             yield_xmlns_attributes: config.yield_xmlns_attributes,
+            reject_malformed_markup: config.reject_malformed_markup,
             bom_len,
             last_event_span: Span::default(),
             last_error_position: 0,
@@ -868,6 +955,7 @@ impl<'a> QuickReader<'a> {
                         Reader::Ns(_) => true,
                     },
                     yield_xmlns_attributes: self.yield_xmlns_attributes,
+                    reject_malformed_markup: self.reject_malformed_markup,
                     ..Default::default()
                 };
                 match &result.event {
@@ -876,6 +964,18 @@ impl<'a> QuickReader<'a> {
                         if let Err(e) = check_name_len(name.as_ref()) {
                             self.last_error_position = begin;
                             return Err(XmlError::invalid_argument(e));
+                        }
+                        // End tags must match their start tags, which quick-xml checks, so only
+                        // start tags are checked here.
+                        if self.reject_malformed_markup && !is_valid_name(name.into_inner()) {
+                            self.last_error_position = begin;
+                            return Err(XmlError::invalid_argument("Invalid element name"));
+                        }
+                        if self.reject_malformed_markup
+                            && !attributes_well_formed(bytes_start.attributes_raw())
+                        {
+                            self.last_error_position = begin;
+                            return Err(XmlError::invalid_argument("Malformed attributes"));
                         }
                         let decomposed = decompose_and_validate(name);
                         result.local_name_valid = decomposed.local_name_valid;
@@ -891,13 +991,28 @@ impl<'a> QuickReader<'a> {
                         result.local_name_valid = decomposed.local_name_valid;
                         result.prefix_valid = decomposed.prefix_valid;
                     }
-                    Event::GeneralRef(bytes_ref) => match expand(bytes_ref.deref().as_bytes()) {
-                        Ok(expanded) => result.expanded_entity = expanded,
-                        Err(e) => {
-                            self.last_error_position = begin;
-                            return Err(XmlError::invalid_argument(e));
+                    Event::GeneralRef(bytes_ref) => {
+                        let expanded = if self.reject_malformed_markup {
+                            expand_reference(bytes_ref.deref())
+                        } else {
+                            expand(bytes_ref.deref().as_bytes())
+                        };
+                        match expanded {
+                            Ok(expanded) => result.expanded_entity = expanded,
+                            Err(e) => {
+                                self.last_error_position = begin;
+                                return Err(XmlError::invalid_argument(e));
+                            }
                         }
-                    },
+                    }
+                    Event::Text(bytes_text) => {
+                        // "]]>" may only end a CDATA section
+                        // (https://www.w3.org/TR/xml/#NT-CharData).
+                        if self.reject_malformed_markup && bytes_text.deref().contains("]]>") {
+                            self.last_error_position = begin;
+                            return Err(XmlError::invalid_argument("\"]]>\" in text"));
+                        }
+                    }
                     _ => {}
                 };
                 Ok(result)
@@ -1437,7 +1552,7 @@ mod tests {
 
     #[gtest]
     fn test_entities_in_attributes() -> Result<()> {
-        let xml = "<test valid='&lt;+&#60;+&#x3c;' missingsemicolon='blah&lt' unsupported='&userdefined;' bom='\u{FEFF}&lt;&lt;' doublebom='\u{FEFF}\u{FEFF}&amp;' missingsemicolonwhitespace='1\r\n&#10;\t&lt' unsupportedwhitespace='&foo\r\nbar\t;'/>";
+        let xml = "<test valid='&lt;+&#60;+&#x3c;' missingsemicolon='blah&lt' unsupported='&userdefined;' colons='&:a;&a::b;' bom='\u{FEFF}&lt;&lt;' doublebom='\u{FEFF}\u{FEFF}&amp;' missingsemicolonwhitespace='1\r\n&#10;\t&lt' unsupportedwhitespace='&foo\r\nbar\t;'/>";
         let mut reader = QuickReader::create(xml).unwrap();
 
         // <test>
@@ -1452,13 +1567,16 @@ mod tests {
             ("valid", "<+<+<"),
             ("missingsemicolon", "blah&lt"),
             ("unsupported", "&userdefined;"),
+            // Names may contain ':' anywhere (https://www.w3.org/TR/xml/#NT-Name).
+            ("colons", "&:a;&a::b;"),
             ("bom", "\u{FEFF}<<"),
             ("doublebom", "\u{FEFF}\u{FEFF}&"),
-            // A reference that cannot be parsed: the value is kept as written, with its
-            // whitespace normalized.
+            // Unless `reject_malformed_markup` is set (see
+            // `test_malformed_references_in_attributes`), a reference that cannot be parsed keeps
+            // the value as written, with its whitespace normalized.
             ("missingsemicolonwhitespace", "1 &#10; &lt"),
-            // An unknown "reference" is kept as written; quick-xml does not check that it is a
-            // valid name, so it can contain whitespace, which is normalized.
+            // An unknown "reference" is kept as written; unless `reject_malformed_markup` is set,
+            // its name is not checked, so it can contain whitespace, which is normalized.
             ("unsupportedwhitespace", "&foo bar ;"),
         ] {
             let opt_attribute = attrs.next();
@@ -1473,6 +1591,119 @@ mod tests {
         let opt_attribute = attrs.next();
         expect_true!(opt_attribute.is_none());
         Ok(())
+    }
+
+    /// Creates a reader with `reject_malformed_markup` set.
+    fn create_rejecting_malformed_markup(xml: &str) -> QuickReader<'_> {
+        QuickReader::create_with_config(
+            xml,
+            ReaderConfig { reject_malformed_markup: true, ..Default::default() },
+        )
+        .unwrap()
+    }
+
+    /// Reads the events of `reader` up to the end, and returns the first error, if any.
+    fn read_to_end(reader: &mut QuickReader) -> std::result::Result<(), XmlError> {
+        loop {
+            if reader.next_event()?.event_type() == EventType::Eof {
+                return Ok(());
+            }
+        }
+    }
+
+    #[gtest]
+    fn test_malformed_references_in_attributes() -> Result<()> {
+        // An unescaped '&', a reference without ';', or a "reference" whose name is not valid:
+        // rejected only if `reject_malformed_markup` is set (see `test_entities_in_attributes`).
+        for xml in [
+            "<a x='a&b'/>",
+            "<a x='blah&lt'/>",
+            "<a x='1\r\n&#10;\t&lt'/>",
+            "<a x='&a b;'/>",
+            "<a x='&1a;'/>",
+        ] {
+            let mut reader = create_rejecting_malformed_markup(xml);
+            let event = reader.next_event();
+            verify_true!(event.is_ok())?;
+            let mut event = event.unwrap();
+            let opt_attribute = event.attrs().next();
+            verify_true!(opt_attribute.is_some())?;
+            expect_true!(opt_attribute.unwrap().is_err());
+
+            let mut reader = QuickReader::create(xml).unwrap();
+            let mut event = reader.next_event().unwrap();
+            let opt_attribute = event.attrs().next();
+            verify_true!(opt_attribute.is_some())?;
+            expect_true!(opt_attribute.unwrap().is_ok());
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_malformed_markup() -> Result<()> {
+        for (xml, error_position) in [
+            // "]]>" in text.
+            ("<a>x]]>y</a>", 3),
+            // No whitespace between attributes.
+            ("<a x='1'y='2'/>", 0),
+            ("<a><b x=\"1\"y=\"2\"></b></a>", 3),
+            // A quote in a name does not hide what follows it.
+            ("<a a'=\"1\"b=\"2\" c' =\"3\"/>", 0),
+            ("<a><b' x=\"1\" '=\"2\"z=\"3\"/></a>", 3),
+            // An element or attribute name that is not a valid `Name`.
+            ("<1a/>", 0),
+            ("<a><b 1c='1'></b></a>", 3),
+            ("<a=\"1\"b=\"2\"/>", 0),
+            // "--" in a comment, or a comment ending with '-': at the '-' (from quick-xml).
+            ("<a><!-- a -- b --></a>", 10),
+            ("<!-- ---------- --><a/>", 5),
+            ("<!-- a ---><a/>", 7),
+            // A reference whose name is not valid.
+            ("<a>x&a b;</a>", 4),
+            ("<a>&1a;</a>", 3),
+        ] {
+            let mut reader = create_rejecting_malformed_markup(xml);
+            expect_true!(read_to_end(&mut reader).is_err(), "{xml}");
+            expect_eq!(reader.last_error_position(), error_position, "{xml}");
+            // Accepted unless `reject_malformed_markup` is set.
+            expect_true!(read_to_end(&mut QuickReader::create(xml).unwrap()).is_ok(), "{xml}");
+        }
+        // Their well-formed counterparts.
+        for xml in [
+            "<a>x]]&gt;y</a>",
+            "<!-- a - b --><a/>",
+            "<a>&:a;&a::b;</a>",
+            "<a x='1' y=\"2\"\n\tz='\"'/>",
+            "<a x='1'></a>",
+            "<_a.b-c:d x = '1'\ty\n=\"2\" :z=''/>",
+        ] {
+            expect_true!(read_to_end(&mut create_rejecting_malformed_markup(xml)).is_ok(), "{xml}");
+        }
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_attributes_well_formed() {
+        for attributes in ["", " ", " x='1'", " x='1' ", "\tx = \"'\"\n:y='\"' ", " a:b:c=''"] {
+            expect_true!(attributes_well_formed(attributes), "{attributes:?}");
+        }
+        for attributes in [
+            "x='1'",
+            " x='1'y='2'",
+            " x",
+            " x=",
+            " x=1",
+            " x='1",
+            " x=='1'",
+            " 1x='1'",
+            " x'='1'",
+            " x='1' /",
+            // The quote in the name does not start a value that would hide `="1"b="2" c'`.
+            " a'=\"1\"b=\"2\" c' =\"3\"",
+            " x=\"1\" '=\"2\"z=\"3\"",
+        ] {
+            expect_false!(attributes_well_formed(attributes), "{attributes:?}");
+        }
     }
 
     #[gtest]
@@ -2161,7 +2392,8 @@ mod tests {
         verify_true!(event.is_ok())?;
         let event = event.unwrap();
         expect_eq!(event.event_type(), EventType::Comment);
-        // However, quick-xml does not care and just tries its best to get the content.
+        // However, unless `reject_malformed_markup` is set, quick-xml does not care and just tries
+        // its best to get the content.
         expect_eq!(event.content().as_slice(), b"--blahblah...".as_slice());
 
         let event = reader.next_event();
@@ -2172,6 +2404,12 @@ mod tests {
         let event = reader.next_event();
         verify_true!(event.is_ok())?;
         expect_eq!(event.unwrap().event_type(), EventType::Eof);
+
+        // With `reject_malformed_markup`, the comment is rejected at its second '-'.
+        let mut reader = create_rejecting_malformed_markup(xml);
+        expect_true!(reader.next_event().is_ok());
+        expect_true!(reader.next_event().is_err());
+        expect_eq!(reader.last_error_position(), 7);
         Ok(())
     }
 
