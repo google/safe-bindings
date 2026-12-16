@@ -190,12 +190,13 @@ pub fn to_string_pretty_with_options(
 ///
 /// # UTF-8
 ///
-/// This stores strings as UTF-8. All methods working with strings, accept `&[u8]` and do a lossy
+/// This stores strings as UTF-8. Most methods working with strings accept `&[u8]` and do a lossy
 /// conversion to a UTF-8 string internally. This avoids panics and makes the common case easy to
 /// use from C++. But it could lead to (a) incorrect/unexpected behavior and (b) it incurs an
 /// allocation when the given string is not UTF-8.
 ///
-/// If you expect to with non-UTF-8 data, validate it manually before passing it to this library.
+/// Use [Value::from_utf8] to construct a string with strict UTF-8 validation, or validate
+/// non-UTF-8 data manually before passing it to other methods.
 #[derive(Default, PartialEq, Clone, RefCast)]
 #[repr(transparent)]
 pub struct Value {
@@ -304,6 +305,18 @@ impl Value {
     /// Returns a new [Value] that is an empty object.
     pub fn object() -> Self {
         Value { value: serde_json::Value::Object(serde_json::Map::new()) }
+    }
+
+    /// Creates a string [Value] from UTF-8 bytes.
+    ///
+    /// Returns an invalid-argument error with Rust's `Utf8Error` diagnostic if `data` is not
+    /// valid UTF-8.
+    #[crubit_annotate::must_bind]
+    pub fn from_utf8(data: &[u8]) -> StatusOr<Value> {
+        match std::str::from_utf8(data) {
+            Ok(s) => Ok(Value { value: serde_json::Value::from(s) }),
+            Err(err) => Err(invalid_argument_error(err.to_string())),
+        }
     }
 
     /// Returns true if this [Value] is empty.
