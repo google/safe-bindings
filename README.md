@@ -11,6 +11,7 @@ C++ wrappers (using Crubit) for Rust libraries.
 | elf          | [elf](https://crates.io/crates/elf)               | Compiles |
 | fft          | [ndrustfft](https://crates.io/crates/ndrustfft)   | Compiles |
 | kamadak_exif | [kamadak-exif](https://crates.io/crates/kamadak-exif) | Compiles      |
+| lz4          | [lz4_flex](https://crates.io/crates/lz4_flex)     | Compiles |
 | lzma         | [lzma-rust2](https://crates.io/crates/lzma-rust2) | Compiles |
 | pixel_bridge | [image](https://crates.io/crates/image)           | Compiles |
 | regex        | [regex](https://crates.io/crates/regex)           | Compiles |
