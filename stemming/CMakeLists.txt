@@ -9,6 +9,7 @@ project(stemming
   VERSION 0.1.0
   LANGUAGES CXX C)
 
+set(CMAKE_SKIP_INSTALL_RULES ON)
 include(FetchContent)
 
 # Fetch snowball source to build the compiler and generate Rust algorithms.
@@ -99,15 +100,52 @@ corrosion_import_crate(MANIFEST_PATH "${CMAKE_CURRENT_BINARY_DIR}/rust/Cargo.tom
 add_dependencies(cargo-prebuild_rust generate_rust_algorithms)
 
 FetchContent_Declare(
+  googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG v1.18.0
+  FIND_PACKAGE_ARGS NAMES GTest
+)
+FetchContent_MakeAvailable(googletest)
+
+FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
 
 add_library(snowball_stemmer_wrap snowball_stemmer_wrap.cc snowball_stemmer_wrap.h)
-target_link_libraries(snowball_stemmer_wrap PRIVATE rust absl::strings)
+target_link_libraries(snowball_stemmer_wrap
+  PUBLIC
+    absl::strings
+  PRIVATE
+    rust
+)
 target_include_directories(snowball_stemmer_wrap PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(stemming_example main.cc)
 target_link_libraries(stemming_example PRIVATE snowball_stemmer_wrap absl::strings)
+
+enable_testing()
+include(GoogleTest)
+
+add_test(NAME stemming_example COMMAND stemming_example)
+set_tests_properties(stemming_example PROPERTIES LABELS example)
+
+add_executable(libstemmer_test libstemmer_test.cc)
+target_include_directories(libstemmer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(libstemmer_test PRIVATE
+  rust
+  GTest::gtest_main
+)
+gtest_discover_tests(libstemmer_test TEST_PREFIX "libstemmer_test.")
+
+add_executable(snowball_stemmer_wrap_test snowball_stemmer_wrap_test.cc)
+target_link_libraries(snowball_stemmer_wrap_test PRIVATE
+  snowball_stemmer_wrap
+  absl::strings
+  GTest::gtest_main
+)
+gtest_discover_tests(snowball_stemmer_wrap_test TEST_PREFIX "snowball_stemmer_wrap_test.")
