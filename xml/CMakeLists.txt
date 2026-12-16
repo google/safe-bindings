@@ -88,7 +88,7 @@ target_link_libraries(xmltree_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(xmltree_test)
+gtest_discover_tests(xmltree_test TEST_PREFIX "xmltree_test.")
 
 add_executable(quick_reader_test quick_reader_test.cc)
 target_link_libraries(quick_reader_test PRIVATE
@@ -100,7 +100,7 @@ target_link_libraries(quick_reader_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(quick_reader_test)
+gtest_discover_tests(quick_reader_test TEST_PREFIX "quick_reader_test.")
 
 add_executable(quick_writer_test quick_writer_test.cc)
 target_link_libraries(quick_writer_test PRIVATE
@@ -111,7 +111,7 @@ target_link_libraries(quick_writer_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(quick_writer_test)
+gtest_discover_tests(quick_writer_test TEST_PREFIX "quick_writer_test.")
 
 add_executable(xmltree_rust_bindings_test rust/xmltree_rust_bindings_test.cc)
 target_link_libraries(xmltree_rust_bindings_test PRIVATE
@@ -124,7 +124,7 @@ target_link_libraries(xmltree_rust_bindings_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(xmltree_rust_bindings_test)
+gtest_discover_tests(xmltree_rust_bindings_test TEST_PREFIX "xmltree_rust_bindings_test.")
 
 add_executable(quick_reader_rust_bindings_test rust/quick_reader_rust_bindings_test.cc)
 target_link_libraries(quick_reader_rust_bindings_test PRIVATE
@@ -137,7 +137,7 @@ target_link_libraries(quick_reader_rust_bindings_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(quick_reader_rust_bindings_test)
+gtest_discover_tests(quick_reader_rust_bindings_test TEST_PREFIX "quick_reader_rust_bindings_test.")
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 add_test(
