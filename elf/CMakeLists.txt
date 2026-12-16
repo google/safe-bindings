@@ -21,6 +21,26 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(Corrosion)
 
+FetchContent_Declare(
+  googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG v1.18.0
+  FIND_PACKAGE_ARGS NAMES GTest
+)
+FetchContent_MakeAvailable(googletest)
+
+set(ABSL_BUILD_TEST_HELPERS ON CACHE BOOL "" FORCE)
+set(ABSL_USE_EXTERNAL_GOOGLETEST ON CACHE BOOL "" FORCE)
+set(ABSL_FIND_GOOGLETEST OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  absl
+  GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
+  FIND_PACKAGE_ARGS NAMES absl
+)
+FetchContent_MakeAvailable(absl)
+
 corrosion_experimental_crubit(elf_cpp_bindings)
 corrosion_import_crate(MANIFEST_PATH Cargo.toml)
 
@@ -43,13 +63,6 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_BINARY_DIR}/copy_crubit_lib.cmake"
 )
 
-FetchContent_Declare(
-  absl
-  GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
-  FIND_PACKAGE_ARGS NAMES absl
-)
-FetchContent_MakeAvailable(absl)
-
 add_library(crubit_helpers INTERFACE)
 target_include_directories(crubit_helpers INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(crubit_helpers INTERFACE absl::strings absl::span)
@@ -71,4 +84,35 @@ target_link_libraries(elf_example PRIVATE
   absl::statusor
   absl::strings
   absl::str_format
+)
+
+enable_testing()
+include(GoogleTest)
+
+add_test(NAME elf_example COMMAND elf_example)
+set_tests_properties(elf_example PROPERTIES LABELS example)
+
+add_executable(elf_bridge_test elf_bridge_test.cc)
+target_compile_definitions(elf_bridge_test PRIVATE
+  ELF_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata"
+)
+target_link_libraries(elf_bridge_test PRIVATE
+  elf_bridge
+  elf_cpp_bindings
+  absl::status
+  absl::status_macros
+  absl::status_matchers
+  absl::statusor
+  absl::strings
+  GTest::gmock
+  GTest::gtest_main
+)
+gtest_discover_tests(elf_bridge_test TEST_PREFIX "elf_bridge_test.")
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+add_test(
+  NAME elf_rust_test
+  COMMAND "${CARGO_EXECUTABLE}" test
+    --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo_test"
 )

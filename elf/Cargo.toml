@@ -21,6 +21,7 @@ include = [
     "*.h",
     "*.cc",
     "CMakeLists.txt",
+    "testdata/**",
 ]
 
 [lib]
@@ -31,3 +32,6 @@ doctest = false
 anyhow = "1"
 crubit_annotate = "0.1.0"
 elf = "0.8"
+
+[dev-dependencies]
+googletest = "0.14"

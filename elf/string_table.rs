@@ -50,3 +50,44 @@ impl StringTable {
         self.get_slice(offset).map(|s| s.to_vec())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_empty_table_errors() {
+        let st = StringTable::default();
+        assert!(st.get(0).is_err());
+        assert!(st.get(1).is_err());
+    }
+
+    #[gtest]
+    fn test_get_index_0_gives_empty_string() {
+        let data = [0u8, 42u8, 0u8];
+        let st = StringTable::new(&data);
+        assert_eq!(st.get(0).unwrap(), b"");
+    }
+
+    #[gtest]
+    fn test_get_bytes_works() {
+        let data = [0u8, 0x45, 0x4C, 0x46, 0u8];
+        let st = StringTable::new(&data);
+        assert_eq!(st.get(1).unwrap(), vec![0x45, 0x4c, 0x46]);
+    }
+
+    #[gtest]
+    fn test_get_index_out_of_bounds_errors() {
+        let data = [0u8, 0x45, 0x4C, 0x46, 0u8];
+        let st = StringTable::new(&data);
+        assert!(st.get(7).is_err());
+    }
+
+    #[gtest]
+    fn test_get_with_malformed_table_no_trailing_nul() {
+        let data = [0u8, 0x45, 0x4C, 0x46];
+        let st = StringTable::new(&data);
+        assert!(st.get(1).is_err());
+    }
+}

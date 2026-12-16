@@ -227,3 +227,363 @@ impl GnuHashTable {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::string_table::StringTable;
+    use crate::symbol::{Symbol, SymbolTable};
+    use elf::endian::LittleEndian;
+    use elf::file::Class;
+    use googletest::prelude::*;
+    use std::path::PathBuf;
+
+    fn testdata_path(filename: &str) -> PathBuf {
+        if let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
+            PathBuf::from(manifest_dir).join("testdata").join(filename)
+        } else {
+            PathBuf::from("testdata").join(filename)
+        }
+    }
+
+    // Sample data for testing SysV hash table.
+    // Generated from a small ELF file with symbols:
+    // 0:
+    // 1: sym1
+    // 2: sym2
+    // 3: sym3
+    // With sysv_hash("sym1")=503809, sysv_hash("sym2")=503810, sysv_hash("sym3")=503811
+    fn get_sysv_hash_data() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+        data.extend_from_slice(&4u32.to_le_bytes()); // nchain
+        data.extend_from_slice(&1u32.to_le_bytes()); // buckets[0]
+        data.extend_from_slice(&0u32.to_le_bytes()); // chains[0]
+        data.extend_from_slice(&2u32.to_le_bytes()); // chains[1]
+        data.extend_from_slice(&3u32.to_le_bytes()); // chains[2]
+        data.extend_from_slice(&0u32.to_le_bytes()); // chains[3]
+        data
+    }
+
+    // Sample data for testing GNU hash table structure parsing.
+    fn get_gnu_hash_data() -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+        data.extend_from_slice(&1u32.to_le_bytes()); // symoffset
+        data.extend_from_slice(&1u32.to_le_bytes()); // bloom_size
+        data.extend_from_slice(&1u32.to_le_bytes()); // bloom_shift
+        data.extend_from_slice(&0xdeadbeefdeadbeefu64.to_le_bytes()); // bloom filter
+        data.extend_from_slice(&1u32.to_le_bytes()); // buckets
+        data.extend_from_slice(&0u32.to_le_bytes()); // hash values
+        data
+    }
+
+    fn get_test_symtab_strtab() -> (SymbolTable, StringTable) {
+        let names = b"\0sym1\0sym2\0sym3\0";
+        let strtab = StringTable::new(names);
+        let mut symtab = SymbolTable { entries: vec![] };
+        symtab.entries.push(Symbol::default()); // NULL symbol
+        symtab.entries.push(Symbol { st_name: 1, ..Default::default() }); // sym1
+        symtab.entries.push(Symbol { st_name: 6, ..Default::default() }); // sym2
+        symtab.entries.push(Symbol { st_name: 11, ..Default::default() }); // sym3
+        (symtab, strtab)
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_new() {
+        let data = get_sysv_hash_data();
+        let hash_table = SysVHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+        expect_that!(hash_table.buckets.len(), eq(1));
+        expect_that!(hash_table.chains.len(), eq(4));
+        expect_that!(hash_table.buckets[0], eq(1));
+        expect_that!(hash_table.chains[0], eq(0));
+        expect_that!(hash_table.chains[1], eq(2));
+        expect_that!(hash_table.chains[2], eq(3));
+        expect_that!(hash_table.chains[3], eq(0));
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_find() {
+        let data = get_sysv_hash_data();
+        let hash_table = SysVHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+        let (symtab, strtab) = get_test_symtab_strtab();
+
+        let result = hash_table.find(b"sym1", &symtab, &strtab).unwrap();
+        expect_that!(result.is_some(), eq(true));
+        let (idx, sym) = result.unwrap();
+        expect_that!(idx, eq(1));
+        expect_that!(sym.st_name, eq(1));
+
+        let result = hash_table.find(b"sym2", &symtab, &strtab).unwrap();
+        expect_that!(result.is_some(), eq(true));
+        let (idx, sym) = result.unwrap();
+        expect_that!(idx, eq(2));
+        expect_that!(sym.st_name, eq(6));
+
+        let result = hash_table.find(b"sym3", &symtab, &strtab).unwrap();
+        expect_that!(result.is_some(), eq(true));
+        let (idx, sym) = result.unwrap();
+        expect_that!(idx, eq(3));
+        expect_that!(sym.st_name, eq(11));
+
+        let result = hash_table.find(b"notfound", &symtab, &strtab).unwrap();
+        expect_that!(result.is_none(), eq(true));
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_find_cycle_safely_terminates() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // nbucket = 1
+        data.extend_from_slice(&3u32.to_le_bytes()); // nchain = 3
+        data.extend_from_slice(&1u32.to_le_bytes()); // buckets[0] = 1 (start at chain index 1)
+        data.extend_from_slice(&0u32.to_le_bytes()); // chains[0] = 0 (ignored, 0th index is
+                                                     // STN_UNDEF)
+        data.extend_from_slice(&2u32.to_le_bytes()); // chains[1] = 2
+        data.extend_from_slice(&1u32.to_le_bytes()); // chains[2] = 1 (points back to 1 creating an
+                                                     // infinite cycle)
+
+        let hash_table = SysVHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+        let (symtab, strtab) = get_test_symtab_strtab();
+
+        // Normally, a cycle in the table would cause an infinite loop. The iterator .take() bounds
+        // it. It skips all matching so it will not find the symbol and eventually breaks
+        // out of the loop and safely returns None.
+        let result = hash_table.find(b"sym99", &symtab, &strtab).unwrap();
+        expect_that!(result.is_none(), eq(true));
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_find_empty_buckets() {
+        let hash_table = SysVHashTable { buckets: vec![], chains: vec![] };
+        let (symtab, strtab) = get_test_symtab_strtab();
+        let result = hash_table.find(b"sym1", &symtab, &strtab).unwrap();
+        expect_that!(result.is_none(), eq(true));
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_find_malformed_symbol_index() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+        data.extend_from_slice(&2u32.to_le_bytes()); // nchain
+        data.extend_from_slice(&1u32.to_le_bytes()); // buckets[0] = 1
+        data.extend_from_slice(&0u32.to_le_bytes()); // chains[0]
+        data.extend_from_slice(&99u32.to_le_bytes()); // chains[1] = 99 (out of bounds)
+
+        let hash_table = SysVHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+        let (symtab, strtab) = get_test_symtab_strtab();
+
+        // Use a symbol name that does NOT match the first item in the chain, forcing it to look up
+        // index 99
+        let result = hash_table.find(b"not_sym1", &symtab, &strtab);
+        expect_that!(result.is_err(), eq(true));
+        expect_that!(
+            format!("{:?}", result.err().unwrap()),
+            contains_regex("Symbol index 99 out of bounds")
+        );
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_find_out_of_bounds_string_index() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+        data.extend_from_slice(&2u32.to_le_bytes()); // nchain
+        data.extend_from_slice(&1u32.to_le_bytes()); // buckets[0] = 1
+        data.extend_from_slice(&0u32.to_le_bytes()); // chains[0]
+        data.extend_from_slice(&0u32.to_le_bytes()); // chains[1]
+
+        let hash_table = SysVHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+
+        let mut symtab = SymbolTable { entries: vec![] };
+        symtab.entries.push(Symbol::default());
+        // Add a symbol with st_name well past the end of the string table.
+        symtab.entries.push(Symbol { st_name: 9999, ..Default::default() });
+        let strtab = StringTable::new(b"\0sym1\0");
+
+        let result = hash_table.find(b"sym1", &symtab, &strtab);
+        expect_that!(result.is_err(), eq(true));
+        expect_that!(
+            format!("{:?}", result.err().unwrap()),
+            contains_regex("StringTable: Bad offset 9999")
+        );
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_new_invalid_data_size() {
+        let data = get_sysv_hash_data();
+        // Cut the data buffer short so it fails to parse headers/buckets/chains correctly.
+        let short_data = &data[..8];
+
+        let result = SysVHashTable::new(LittleEndian, Class::ELF64, short_data);
+        expect_that!(result.is_err(), eq(true));
+    }
+
+    #[gtest]
+    fn test_sysv_hash_deterministic_output() {
+        // Simple test to ensure sysv_hash behaves predictably
+        expect_that!(sysv_hash(b"sym1"), eq(503809));
+        expect_that!(sysv_hash(b"sym2"), eq(503810));
+        expect_that!(sysv_hash(b"sym3"), eq(503811));
+    }
+
+    #[gtest]
+    fn test_gnu_hash_table_new_elf64() {
+        let data = get_gnu_hash_data();
+        let hash_table = GnuHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+        expect_that!(hash_table.hdr.nbucket, eq(1));
+        expect_that!(hash_table.hdr.table_start_idx, eq(1));
+        expect_that!(hash_table.hdr.nbloom, eq(1));
+        expect_that!(hash_table.hdr.nshift, eq(1));
+        expect_that!(hash_table.bloom.len(), eq(1));
+        expect_that!(hash_table.bloom[0], eq(0xdeadbeefdeadbeef));
+        expect_that!(hash_table.buckets.len(), eq(1));
+        expect_that!(hash_table.buckets[0], eq(1));
+        expect_that!(hash_table.chains.len(), eq(1));
+        expect_that!(hash_table.chains[0], eq(0));
+    }
+
+    #[gtest]
+    fn test_gnu_hash_table_new_elf32() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+        data.extend_from_slice(&1u32.to_le_bytes()); // symoffset
+        data.extend_from_slice(&1u32.to_le_bytes()); // bloom_size
+        data.extend_from_slice(&1u32.to_le_bytes()); // bloom_shift
+        data.extend_from_slice(&0xdeadbeefu32.to_le_bytes()); // bloom filter
+        data.extend_from_slice(&1u32.to_le_bytes()); // buckets
+        data.extend_from_slice(&0u32.to_le_bytes()); // hash values
+        let hash_table = GnuHashTable::new(LittleEndian, Class::ELF32, &data).unwrap();
+        expect_that!(hash_table.hdr.nbucket, eq(1));
+        expect_that!(hash_table.hdr.table_start_idx, eq(1));
+        expect_that!(hash_table.hdr.nbloom, eq(1));
+        expect_that!(hash_table.hdr.nshift, eq(1));
+        expect_that!(hash_table.bloom.len(), eq(1));
+        expect_that!(hash_table.bloom[0], eq(0xdeadbeef));
+        expect_that!(hash_table.buckets.len(), eq(1));
+        expect_that!(hash_table.buckets[0], eq(1));
+        expect_that!(hash_table.chains.len(), eq(1));
+        expect_that!(hash_table.chains[0], eq(0));
+    }
+
+    #[gtest]
+    fn test_gnu_hash_table_find_not_found_dummy() {
+        let data = get_gnu_hash_data();
+        let hash_table = GnuHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+        let (symtab, strtab) = get_test_symtab_strtab();
+        let result = hash_table.find(b"sym1", &symtab, &strtab).unwrap();
+        expect_that!(result.is_none(), eq(true));
+    }
+
+    #[gtest]
+    fn test_gnu_hash_table_find_bloom_filter_reject() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+        data.extend_from_slice(&1u32.to_le_bytes()); // symoffset
+        data.extend_from_slice(&1u32.to_le_bytes()); // bloom_size
+        data.extend_from_slice(&1u32.to_le_bytes()); // bloom_shift
+
+        // Use an empty bloom filter (0) so EVERYTHING gets rejected
+        data.extend_from_slice(&0u64.to_le_bytes()); // bloom filter
+        data.extend_from_slice(&1u32.to_le_bytes()); // buckets
+        data.extend_from_slice(&0u32.to_le_bytes()); // hash values
+
+        let hash_table = GnuHashTable::new(LittleEndian, Class::ELF64, &data).unwrap();
+        let (symtab, strtab) = get_test_symtab_strtab();
+
+        // Should return early due to bloom filter instead of continuing to check hash chains
+        let result = hash_table.find(b"sym1", &symtab, &strtab).unwrap();
+        expect_that!(result.is_none(), eq(true));
+    }
+
+    #[gtest]
+    fn test_gnu_hash_table_find_real_data() {
+        let path = testdata_path("elf_cc.elf");
+
+        let file_data = std::fs::read(&path).expect("Could not read generated_elf test data");
+        let elf_bytes = elf::ElfBytes::<elf::endian::AnyEndian>::minimal_parse(&file_data).unwrap();
+
+        // Find .dynsym and .gnu.hash section headers
+        let shdrs = elf_bytes.section_headers().unwrap();
+        let symtab_shdr = shdrs.iter().find(|shdr| shdr.sh_type == elf::abi::SHT_DYNSYM).unwrap();
+        let strtab_shdr = shdrs.get(symtab_shdr.sh_link as usize).unwrap();
+        let gnuhash_shdr =
+            shdrs.iter().find(|shdr| shdr.sh_type == elf::abi::SHT_GNU_HASH).unwrap();
+
+        let (symtab_data, _) = elf_bytes.section_data(&symtab_shdr).unwrap();
+        let (strtab_data, _) = elf_bytes.section_data(&strtab_shdr).unwrap();
+        let (gnuhash_data, _) = elf_bytes.section_data(&gnuhash_shdr).unwrap();
+
+        let tp_symtab = elf::symbol::SymbolTable::new(
+            elf_bytes.ehdr.endianness,
+            elf_bytes.ehdr.class,
+            symtab_data,
+        );
+        let symtab = SymbolTable::from(tp_symtab.clone());
+        let strtab = StringTable::new(strtab_data);
+
+        let hash_table =
+            GnuHashTable::new(elf_bytes.ehdr.endianness, elf_bytes.ehdr.class, gnuhash_data)
+                .unwrap();
+
+        // The test_elf.cc binary explicitly exports the "foo" function.
+        let symbol_name = b"foo";
+
+        // Test symbol is found successfully
+        let result = hash_table.find(symbol_name, &symtab, &strtab).unwrap();
+        expect_that!(result.is_some(), eq(true));
+
+        if let Some((_, sym)) = result {
+            let found_name = strtab.get_slice(sym.st_name as usize).unwrap();
+            expect_that!(found_name, eq(symbol_name.as_slice()));
+        }
+
+        // Test missing symbol
+        let missing = hash_table.find(b"does_not_exist_at_all", &symtab, &strtab).unwrap();
+        expect_that!(missing.is_none(), eq(true));
+    }
+
+    #[gtest]
+    fn test_sysv_hash_table_find_real_data() {
+        let path = testdata_path("elf_cc_sysv.elf");
+
+        let file_data = std::fs::read(&path).expect("Could not read generated_elf_sysv test data");
+        let elf_bytes = elf::ElfBytes::<elf::endian::AnyEndian>::minimal_parse(&file_data).unwrap();
+
+        // Find .dynsym and .hash section headers
+        let shdrs = elf_bytes.section_headers().unwrap();
+        let symtab_shdr = shdrs.iter().find(|shdr| shdr.sh_type == elf::abi::SHT_DYNSYM).unwrap();
+        let strtab_shdr = shdrs.get(symtab_shdr.sh_link as usize).unwrap();
+        let sysvhash_shdr = shdrs.iter().find(|shdr| shdr.sh_type == elf::abi::SHT_HASH).unwrap();
+
+        let (symtab_data, _) = elf_bytes.section_data(&symtab_shdr).unwrap();
+        let (strtab_data, _) = elf_bytes.section_data(&strtab_shdr).unwrap();
+        let (sysvhash_data, _) = elf_bytes.section_data(&sysvhash_shdr).unwrap();
+
+        let tp_symtab = elf::symbol::SymbolTable::new(
+            elf_bytes.ehdr.endianness,
+            elf_bytes.ehdr.class,
+            symtab_data,
+        );
+        let symtab = SymbolTable::from(tp_symtab.clone());
+        let strtab = StringTable::new(strtab_data);
+
+        let hash_table =
+            SysVHashTable::new(elf_bytes.ehdr.endianness, elf_bytes.ehdr.class, sysvhash_data)
+                .unwrap();
+
+        // The test_elf_sysv binary explicitly exports the "foo" function.
+        let symbol_name = b"foo";
+
+        // Test symbol is found successfully
+        let result = hash_table.find(symbol_name, &symtab, &strtab).unwrap();
+        expect_that!(result.is_some(), eq(true));
+
+        if let Some((_, sym)) = result {
+            let found_name = strtab.get_slice(sym.st_name as usize).unwrap();
+            expect_that!(found_name, eq(symbol_name.as_slice()));
+        }
+
+        // Test missing symbol
+        let missing = hash_table.find(b"does_not_exist_at_all", &symtab, &strtab).unwrap();
+        expect_that!(missing.is_none(), eq(true));
+    }
+}
