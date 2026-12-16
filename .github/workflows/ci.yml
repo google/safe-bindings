@@ -90,6 +90,15 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=ignore
 
+      - name: Build and test lzma with lzip enabled
+        if: matrix.binding == 'lzma'
+        run: |
+          cmake -B build-lzip -S lzma \
+            -DLZMA_ENABLE_LZIP=ON \
+            -DFETCHCONTENT_SOURCE_DIR_CRUBIT="${RUNNER_TEMP}/crubit"
+          cmake --build build-lzip --parallel
+          ctest --test-dir build-lzip --output-on-failure --no-tests=error
+
   summary:
     name: summary
     needs: [setup, build]
