@@ -980,7 +980,7 @@ impl FsZipStreamReader {
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use crate::{BufferedZipWriter, CompressionMethod, ZipErrorCode, ZipWriterFileOptions};
     use googletest::prelude::*;
     use std::collections::HashMap;

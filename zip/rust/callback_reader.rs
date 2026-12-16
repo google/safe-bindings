@@ -430,7 +430,7 @@ impl Seek for CallbackReader {
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use crate::ZipErrorCode;
     use googletest::prelude::*;
     use std::collections::HashMap;
