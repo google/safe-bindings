@@ -186,6 +186,29 @@ pub fn to_string_pretty_with_options(
     )
 }
 
+/// The JSON value category of a [Value].
+///
+/// Signed integers and non-negative integers that fit in `i64` (`0..=i64::MAX`) classify as
+/// [`ValueType::Int64`]; [`ValueType::Uint64`] is returned only for unsigned integers exceeding
+/// `i64::MAX`, and [`ValueType::Double`] is returned for floating-point numbers.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[crubit_annotate::must_bind]
+#[crubit_annotate::cpp_enum(kind = "enum class")]
+pub struct ValueType(u8);
+
+#[allow(non_upper_case_globals)]
+impl ValueType {
+    pub const Null: Self = Self(0);
+    pub const Bool: Self = Self(1);
+    pub const Int64: Self = Self(2);
+    pub const Uint64: Self = Self(3);
+    pub const Double: Self = Self(4);
+    pub const String: Self = Self(5);
+    pub const Array: Self = Self(6);
+    pub const Object: Self = Self(7);
+}
+
 /// A JSON value.
 ///
 /// # UTF-8
@@ -280,6 +303,31 @@ impl Value {
     /// Returns true if this [Value] is a uint64.
     pub fn is_uint64(&self) -> bool {
         self.value.is_u64()
+    }
+
+    /// Returns the [ValueType] of this [Value].
+    ///
+    /// Non-negative integers in `0..=i64::MAX` return [`ValueType::Int64`]; unsigned integers
+    /// greater than `i64::MAX` return [`ValueType::Uint64`].
+    #[must_use]
+    #[crubit_annotate::must_bind]
+    pub fn value_type(&self) -> ValueType {
+        match &self.value {
+            serde_json::Value::Null => ValueType::Null,
+            serde_json::Value::Bool(_) => ValueType::Bool,
+            serde_json::Value::Number(n) => {
+                if n.is_i64() {
+                    ValueType::Int64
+                } else if n.is_u64() {
+                    ValueType::Uint64
+                } else {
+                    ValueType::Double
+                }
+            }
+            serde_json::Value::String(_) => ValueType::String,
+            serde_json::Value::Array(_) => ValueType::Array,
+            serde_json::Value::Object(_) => ValueType::Object,
+        }
     }
 
     /// Reorders entries in all nested objects within this [Value] alphabetically.
