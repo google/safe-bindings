@@ -1,5 +1,5 @@
-#ifndef SECURITY_JSON_SERDE_JSON_SERDE_JSON_H_
-#define SECURITY_JSON_SERDE_JSON_SERDE_JSON_H_
+#ifndef SAFE_BINDINGS_SERDE_JSON_SERDE_JSON_H_
+#define SAFE_BINDINGS_SERDE_JSON_SERDE_JSON_H_
 
 // Single-include header for serde_json C++ bindings.
 //
@@ -13,9 +13,9 @@
 #include <type_traits>
 #include <utility>
 
-#include "crubit/rust.h"  // IWYU pragma: export
 #include "support/annotations.h"
 #include "support/rs_std/str_ref.h"
+#include "crubit/rust.h"  // IWYU pragma: export
 
 namespace std {
 template <>
@@ -161,4 +161,4 @@ template <typename... Steps>
 
 }  // namespace rust
 
-#endif  // SECURITY_JSON_SERDE_JSON_SERDE_JSON_H_
+#endif  // SAFE_BINDINGS_SERDE_JSON_SERDE_JSON_H_
