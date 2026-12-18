@@ -6,9 +6,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/vec.h"
 #include "crubit/rust.h"
 
 namespace rust {
@@ -81,7 +81,7 @@ TEST(ExifBridgeTest, ParseExifOkSmokeTest) {
       {'M',  'M',  0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00,
        0x01, 0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
        0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
-  rs_std::Result<types::TiffExifDataRs, error::Error> result =
+  rs::Result<types::TiffExifDataRs, error::Error> result =
       tiff::parse_exif(data);
   // Further tests for correctness is done in ../exif_bridge_test.cc.
   EXPECT_TRUE(result.has_value());
@@ -94,7 +94,7 @@ TEST(ExifBridgeTest, ParseExifError) {
        0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x00,
        0x01, 0x90, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x04,
        '0',  '2',  '3',  '1',  0x00, 0x00, 0x00, 0x08});
-  rs_std::Result<types::TiffExifDataRs, error::Error> result =
+  rs::Result<types::TiffExifDataRs, error::Error> result =
       tiff::parse_exif(data);
   ASSERT_FALSE(result.has_value());
   error::Error err = std::move(result).err();
@@ -116,7 +116,7 @@ TEST(ExifBridgeTest, ReaderRawSmokeTest) {
       0x01, 0x00, 0x00, 0x00   // Rational Denominator: 1
   });
   auto reader = reader::Reader::new_();
-  rs_std::Result<reader::Exif, error::Error> exif = reader.read_raw(raw_exif);
+  rs::Result<reader::Exif, error::Error> exif = reader.read_raw(raw_exif);
   ASSERT_TRUE(exif.has_value());
   reader::Exif exif_inner = std::move(exif).value();
   EXPECT_EQ(exif_inner.buf().size(), 34);
@@ -131,7 +131,7 @@ TEST(ExifBridgeTest, WriterSmokeTest) {
 
   // Push field
   static constexpr auto value = std::to_array<uint8_t>({'j', 'p', 'g'});
-  static constexpr std::array<const rs_std::SliceRef<const uint8_t>, 1>
+  static constexpr std::array<const rs::SliceRef<const uint8_t>, 1>
       ascii_values = {value};
   tiff::Field desc =
       tiff::Field::new_(tag::Tag::ImageDescription(), tiff::In::PRIMARY,
@@ -145,17 +145,17 @@ TEST(ExifBridgeTest, WriterSmokeTest) {
   // Set strips
   static constexpr auto strip =
       std::to_array<uint8_t>({'S', 'T', 'R', 'I', 'P'});
-  static constexpr std::array<const rs_std::SliceRef<const uint8_t>, 1> strips =
-      {strip};
+  static constexpr std::array<const rs::SliceRef<const uint8_t>, 1> strips = {
+      strip};
   writer.set_strips(strips, tiff::In::THUMBNAIL);
 
   // Set tiles
   static constexpr auto tile = std::to_array<uint8_t>({'T', 'I', 'L', 'E'});
-  static constexpr std::array<const rs_std::SliceRef<const uint8_t>, 1> tiles =
-      {tile};
+  static constexpr std::array<const rs::SliceRef<const uint8_t>, 1> tiles = {
+      tile};
   writer.set_tiles(tiles, tiff::In::PRIMARY);
 
-  rs_std::Result<rs::Vec<uint8_t>, error::Error> result = writer.write(false);
+  rs::Result<rs::Vec<uint8_t>, error::Error> result = writer.write(false);
   ASSERT_TRUE(result.has_value());
 }
 

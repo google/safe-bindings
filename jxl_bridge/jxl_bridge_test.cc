@@ -1,17 +1,13 @@
 #include "jxl_bridge.h"
 
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
-#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
-#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "rust/jxl_bridge_rs.h"
 
@@ -19,10 +15,8 @@ namespace safe_bindings::jxl_bridge {
 
 namespace {
 
-using ::testing::ElementsAre;
+using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
-using ::testing::status::IsOkAndHolds;
-using ::testing::status::StatusIs;
 
 TEST(JxlBridgeTest, HasJxlSignatureReturnsFalseForEmptyInput) {
   EXPECT_FALSE(HasJxlSignature(absl::Span<const uint8_t>()));

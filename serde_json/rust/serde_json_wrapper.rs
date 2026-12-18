@@ -40,6 +40,8 @@ fn failed_precondition_error(message: impl Into<String>) -> String {
     format!("FAILED_PRECONDITION: {}", message.into())
 }
 mod json_sanitizer;
+#[cfg(test)]
+mod json_sanitizer_test;
 mod serde_json_wrapper_ignore_comments;
 pub use serde_json_wrapper_ignore_comments::parse_ignore_comments;
 mod serde_json_wrapper_numbers_as_strings;
