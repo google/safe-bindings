@@ -222,8 +222,30 @@ class XmlDocument {
 
   // Node Creation
 
-  // Creates a new, detached Element node.
+  // Creates a new, detached Element node without a namespace.
   absl::StatusOr<XmlNodeId> CreateElement(absl::string_view name);
+
+  // Creates a new, detached Element node with an optional namespace (URI and
+  // prefix).
+  //
+  // - If `ns` is `std::nullopt`, creates an element with no namespace.
+  // - If `ns` is provided, `ns->uri` must be non-empty (passing an empty URI
+  //   returns an INVALID_ARGUMENT error).
+  // - `ns->prefix` may be empty to create an element in a default (unprefixed)
+  //   namespace, or non-empty for a prefixed element (e.g., `<w:t>`).
+  //
+  // Note: This sets the element's own namespace and prefix without adding an
+  // `xmlns` declaration attribute; when attached under an ancestor that already
+  // declares the namespace prefix (or default namespace), serialization emits
+  // the qualified element name cleanly without redundant `xmlns` declarations.
+  //
+  // Example usage:
+  //   doc.CreateElement("t", Namespace{.uri = kWmlNs, .prefix = "w"});
+  //   doc.CreateElement("item", Namespace{.uri = "http://example.com",
+  //                                       .prefix = ""});
+  //   doc.CreateElement("plain", std::nullopt);
+  absl::StatusOr<XmlNodeId> CreateElement(absl::string_view name,
+                                          std::optional<Namespace> ns);
 
   // Creates a new, detached Text node.
   absl::StatusOr<XmlNodeId> CreateTextNode(absl::string_view content);

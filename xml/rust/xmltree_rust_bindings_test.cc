@@ -996,5 +996,64 @@ TEST(XmlTreeBindingsTest, RejectsEntityDeclarationsAndAllowsPredefined) {
               IsOkAndHolds(Eq("<>&'\"A")));
 }
 
+TEST(XmlTreeBindingsTest, CreateElementWithNamespace) {
+  static constexpr absl::string_view kXml =
+      R"xml(<w:p xmlns:w="http://example.com/w"/>)xml";
+  absl::StatusOr<XmlDocument> doc_or = ToStatusOr(rust::xmltree_bindings::parse(
+      absl::MakeSpan(reinterpret_cast<const uint8_t*>(kXml.data()),
+                     kXml.size()),
+      DEFAULT_MAX_DEPTH));
+  ASSERT_THAT(doc_or, IsOk());
+  XmlDocument doc = *std::move(doc_or);
+
+  Option<NodeId> root_id = doc.root();
+  ASSERT_TRUE(root_id.has_value());
+
+  StrRef elem_name = *StrRef::FromUtf8("t");
+  StrRef prefix = *StrRef::FromUtf8("w");
+  StrRef ns_uri = *StrRef::FromUtf8("http://example.com/w");
+  StrRef empty_str = *StrRef::FromUtf8("");
+
+  // Prefixed namespaced element.
+  absl::StatusOr<NodeId> prefixed_or =
+      ToStatusOr(doc.create_element_with_ns(elem_name, prefix, ns_uri));
+  ASSERT_THAT(prefixed_or, IsOk());
+  EXPECT_THAT(ToStatusOr(doc.node_name(*prefixed_or)), IsOkAndHolds(Eq("t")));
+  EXPECT_THAT(ToStatusOr(doc.node_prefix(*prefixed_or)),
+              IsOkAndHolds(Optional(Eq("w"))));
+  EXPECT_THAT(ToStatusOr(doc.node_namespace(*prefixed_or)),
+              IsOkAndHolds(Optional(Eq("http://example.com/w"))));
+
+  // Default-namespace element (no prefix, non-empty URI).
+  absl::StatusOr<NodeId> default_ns_or =
+      ToStatusOr(doc.create_element_with_ns(elem_name, std::nullopt, ns_uri));
+  ASSERT_THAT(default_ns_or, IsOk());
+  EXPECT_THAT(ToStatusOr(doc.node_prefix(*default_ns_or)),
+              IsOkAndHolds(Eq(std::nullopt)));
+  EXPECT_THAT(ToStatusOr(doc.node_namespace(*default_ns_or)),
+              IsOkAndHolds(Optional(Eq("http://example.com/w"))));
+
+  // Un-namespaced element (no prefix, no URI).
+  absl::StatusOr<NodeId> plain_or = ToStatusOr(
+      doc.create_element_with_ns(elem_name, std::nullopt, std::nullopt));
+  ASSERT_THAT(plain_or, IsOk());
+  EXPECT_THAT(ToStatusOr(doc.node_namespace(*plain_or)),
+              IsOkAndHolds(Eq(std::nullopt)));
+
+  // Error cases: prefix without URI, empty prefix, empty URI.
+  EXPECT_FALSE(
+      ToStatusOr(doc.create_element_with_ns(elem_name, prefix, std::nullopt))
+          .ok());
+  EXPECT_FALSE(
+      ToStatusOr(doc.create_element_with_ns(elem_name, empty_str, ns_uri))
+          .ok());
+  EXPECT_FALSE(
+      ToStatusOr(doc.create_element_with_ns(elem_name, prefix, empty_str))
+          .ok());
+  EXPECT_FALSE(
+      ToStatusOr(doc.create_element_with_ns(elem_name, std::nullopt, empty_str))
+          .ok());
+}
+
 }  // namespace
 }  // namespace security::xml
