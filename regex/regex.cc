@@ -238,13 +238,20 @@ absl::StatusOr<RegexSet> RegexSet::Compile(
   // Rewrite all patterns as needed.
   std::vector<std::string> rewritten_strings;
   rewritten_strings.reserve(patterns.size());
-  for (absl::string_view pattern : patterns) {
+  for (size_t i = 0; i < patterns.size(); ++i) {
     absl::StatusOr<std::string> rewritten =
-        RewriteWithOptions(pattern, options);
+        RewriteWithOptions(patterns[i], options);
     if (!rewritten.ok()) {
-      return rewritten.status();
+      absl::string_view prefix =
+          rewritten.status().code() == absl::StatusCode::kInvalidArgument
+              ? "error parsing pattern"
+              : "error rewriting pattern";
+      return absl::Status(
+          rewritten.status().code(),
+          absl::StrFormat("%s %zu: %s", prefix, i,
+                          rewritten.status().message()));
     }
-    rewritten_strings.push_back(*rewritten);
+    rewritten_strings.push_back(std::move(*rewritten));
   }
 
   // Create a vector of SliceRefs to match what RegexSetBuilder expects.
