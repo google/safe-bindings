@@ -56,23 +56,19 @@ TEST(Re2DifferencesTest, NestedCharacterClasses) {
   EXPECT_TRUE(regex->IsMatch(text));
 }
 
-// RE2 interprets `<` and `>` after a backslash as literal `<` and `>`
-// characters. Rust regex interprets `\<` and `\>` as start-of-word and
-// end-of-word boundaries.
-TEST(Re2DifferencesTest, WordBoundaries) {
-  absl::string_view pattern = R"(\<foo\>)";
-  absl::string_view text = "foo";
+// Outside character classes, re2_compatibility rewrites `\<` and `\>` to
+// literal `<` and `>` to match RE2. Inside character classes, `regex-syntax`
+// rejects `\<` and `\>` during parsing before AST rewriting can run.
+TEST(Re2DifferencesTest, AngleBracketEscapesInCharClass) {
+  for (absl::string_view pattern : {R"([\<])", R"([\>])"}) {
+    RE2 re2(pattern);
+    EXPECT_TRUE(re2.ok()) << pattern;
 
-  // RE2 expects literal "<foo>".
-  RE2 re2(pattern);
-  ASSERT_TRUE(re2.ok());
-  EXPECT_FALSE(RE2::PartialMatch(text, re2));
-
-  // Rust regex recognizes start/end of word boundaries and matches "foo".
-  absl::StatusOr<Regex> regex = Regex::Compile(
-      pattern, {.encoding = Encoding::kUtf8, .re2_compatibility = true});
-  ASSERT_THAT(regex, IsOk());
-  EXPECT_TRUE(regex->IsMatch(text));
+    EXPECT_THAT(Regex::Compile(pattern, {.encoding = Encoding::kUtf8,
+                                         .re2_compatibility = true}),
+                StatusIs(absl::StatusCode::kInvalidArgument))
+        << pattern;
+  }
 }
 
 // RE2 supports \C to match any single byte (even in UTF-8 mode).

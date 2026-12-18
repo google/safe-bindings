@@ -329,5 +329,12 @@ TEST(RegexWrapperBindingTest, RegexSetBuilderLineTerminator) {
   EXPECT_FALSE(set_multiline.is_match(AsSlice("\nabc")));
 }
 
+TEST(RegexWrapperBindingTest, Escape) {
+  EXPECT_EQ(AsStringView(escape(AsSlice("<b>"))), "<b>");
+  EXPECT_EQ(AsStringView(escape(AsSlice(R"(a.b+c*d?^$()[]{}|\#&-~)"))),
+            R"(a\.b\+c\*d\?\^\$\(\)\[\]\{\}\|\\\#\&\-\~)");
+  EXPECT_EQ(AsStringView(escape(AsSlice(""))), "");
+}
+
 }  // namespace
 }  // namespace regex_cpp_bindings

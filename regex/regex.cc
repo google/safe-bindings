@@ -323,4 +323,9 @@ int GlobalReplace(std::string* str, absl::string_view pattern,
   return GlobalReplace(str, *compiled_regex, rewrite);
 }
 
+std::string Escape(absl::string_view text) {
+  return internal::AsString(
+      regex_cpp_bindings::escape(internal::AsSlice(text)));
+}
+
 }  // namespace security::regex
