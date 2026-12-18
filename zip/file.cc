@@ -10,8 +10,8 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/vec.h"
 #include "converters.h"
 #include "reader_status.h"
 #include "crubit/rust.h"
@@ -160,9 +160,9 @@ absl::StatusOr<RustVecU8Wrapper> ReadBytesImpl(RustZipFile& zip,
 
 // Rust writes into the caller's buffer through this; the slice borrows it and
 // must not outlive the call it is passed to.
-rs_std::SliceRef<uint8_t> AsMutableSlice(absl::Span<char> buf) {
-  return rs_std::SliceRef<uint8_t>(reinterpret_cast<uint8_t*>(buf.data()),
-                                   buf.size());
+rs::SliceRef<uint8_t> AsMutableSlice(absl::Span<char> buf) {
+  return rs::SliceRef<uint8_t>(reinterpret_cast<uint8_t*>(buf.data()),
+                               buf.size());
 }
 
 template <typename RustZipFile>

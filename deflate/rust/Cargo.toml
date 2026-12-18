@@ -11,3 +11,6 @@ doctest = false
 [dependencies]
 bytes = "1"
 flate2 = { version = "1", features = ["rust_backend", "zlib-rs"] }
+
+[dev-dependencies]
+googletest = "0.14"

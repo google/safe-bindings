@@ -10,7 +10,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/vec.h"
 #include "crubit/rust.h"
 
 namespace security::deflate {
