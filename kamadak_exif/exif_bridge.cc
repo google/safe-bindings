@@ -13,9 +13,9 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/vec.h"
 
 namespace security::exif_bridge {
 namespace {
@@ -59,7 +59,7 @@ Value Value::Byte(absl::Span<const uint8_t> value) {
 }
 
 Value Value::Ascii(absl::Span<const std::string> value) {
-  std::vector<rs_std::SliceRef<const uint8_t>> slices;
+  std::vector<rs::SliceRef<const uint8_t>> slices;
   slices.reserve(value.size());
   for (const std::string& s : value) {
     slices.emplace_back(absl::MakeConstSpan(
@@ -118,8 +118,7 @@ rust::reexport::Display Value::display_as(Tag tag) const {
 }
 
 absl::StatusOr<rust::reexport::UIntValue> Value::as_uint() const {
-  rs_std::Result<rust::reexport::UIntValue,
-                 rust::error::Error>
+  rs::Result<rust::reexport::UIntValue, rust::error::Error>
       result = value_.as_uint();
   if (result.has_value()) {
     return std::move(result).value();
@@ -442,8 +441,8 @@ Field::Field(rust::tiff::Field field)
       value_(field_.get_value()) {}
 
 absl::StatusOr<TiffExifData> parse_exif(absl::Span<const uint8_t> data) {
-  rs_std::Result<rust::types::TiffExifDataRs,
-                 rust::error::Error>
+  rs::Result<rust::types::TiffExifDataRs,
+             rust::error::Error>
       result = rust::tiff::parse_exif(data);
   if (!result.has_value()) {
     return FromRustError(std::move(result).err());
@@ -517,7 +516,7 @@ std::optional<Field> Exif::get_mnote_field(uint32_t tag_num) const {
 Reader::Reader() : reader_(rust::reader::Reader::new_()) {}
 
 absl::StatusOr<Exif> Reader::read_raw(absl::Span<const uint8_t> data) {
-  rs_std::Result<rust::reader::Exif, rust::error::Error>
+  rs::Result<rust::reader::Exif, rust::error::Error>
       result = reader_.read_raw(data);
   if (result.has_value()) {
     return Exif(std::move(result).value());
@@ -527,7 +526,7 @@ absl::StatusOr<Exif> Reader::read_raw(absl::Span<const uint8_t> data) {
 
 absl::StatusOr<Exif> Reader::read_from_container(
     absl::Span<const uint8_t> data) {
-  rs_std::Result<rust::reader::Exif, rust::error::Error>
+  rs::Result<rust::reader::Exif, rust::error::Error>
       result = reader_.read_from_container(data);
   if (result.has_value()) {
     return Exif(std::move(result).value());
@@ -554,7 +553,7 @@ void Writer::set_strips(std::vector<std::vector<uint8_t>> strips, In ifd_num) {
 
   for (const auto& v : strips_storage_[idx]) {
     strips_refs_storage_[idx].push_back(
-        rs_std::SliceRef<const uint8_t>(absl::MakeConstSpan(v)));
+        rs::SliceRef<const uint8_t>(absl::MakeConstSpan(v)));
   }
 
   writer_.set_strips(strips_refs_storage_[idx], ifd_num.in_);
@@ -567,7 +566,7 @@ void Writer::set_tiles(std::vector<std::vector<uint8_t>> tiles, In ifd_num) {
 
   for (const auto& v : tiles_storage_[idx]) {
     tiles_refs_storage_[idx].push_back(
-        rs_std::SliceRef<const uint8_t>(absl::MakeConstSpan(v)));
+        rs::SliceRef<const uint8_t>(absl::MakeConstSpan(v)));
   }
 
   writer_.set_tiles(tiles_refs_storage_[idx], ifd_num.in_);
@@ -580,7 +579,7 @@ void Writer::set_jpeg(absl::Span<const uint8_t> jpeg, In ifd_num) {
 }
 
 absl::StatusOr<ExifBytes> Writer::write(bool little_endian) {
-  rs_std::Result<rs::Vec<uint8_t>, rust::error::Error> result =
+  rs::Result<rs::Vec<uint8_t>, rust::error::Error> result =
       writer_.write(little_endian);
   if (!result.has_value()) {
     return FromRustError(std::move(result).err());

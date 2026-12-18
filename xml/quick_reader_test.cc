@@ -1214,7 +1214,7 @@ TEST(QuickReaderTest, MovingReaderPreservesLiveEventAndAttributePointers) {
   EXPECT_EQ(attr_val, "c");
 
   // Moving Attribute and Start transfers ownership of the heap-allocated
-  // rs_std::Vec<uint8_t> caches without relocating their buffers.
+  // rs::Vec<uint8_t> caches without relocating their buffers.
   QuickReader::Attribute moved_attribute = std::move(**opt_attribute);
   QuickReader::Start moved_start = std::move(start);
   EXPECT_EQ(*tag_ns, "http://some.org");

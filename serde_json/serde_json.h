@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "support/annotations.h"
-#include "support/rs_std/str_ref.h"
+#include "support/rs/str_ref.h"
 #include "crubit/rust.h"  // IWYU pragma: export
 
 namespace std {

@@ -14,10 +14,10 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/unit.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/unit.h"
+#include "support/rs/vec.h"
 #include "crubit/rust.h"
 
 namespace rust {
@@ -25,7 +25,7 @@ namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
-using rs_std::SliceRef;
+using rs::SliceRef;
 using testing::DoubleNear;
 using testing::FloatNear;
 using testing::Pointwise;
@@ -72,12 +72,11 @@ MATCHER_P(ComplexNear, max_abs_error, "") {
 
 // Helper to convert Result to absl::Status so we can check transform
 // results with the usual status matchers.
-absl::Status ToStatus(
-    const rs_std::Result<rs_std::unit_t, rs_std::Vec<uint8_t>>& result) {
+absl::Status ToStatus(const rs::Result<rs::unit_t, rs::Vec<uint8_t>>& result) {
   if (result.has_value()) {
     return absl::OkStatus();
   }
-  const rs_std::Vec<uint8_t>& err = result.err();
+  const rs::Vec<uint8_t>& err = result.err();
   return absl::InternalError(
       absl::string_view(reinterpret_cast<const char*>(err.data()), err.size()));
 }
@@ -87,12 +86,11 @@ absl::Status ToStatus(
 // a contiguous array with the same shape as the transform.
 
 template <typename Handler, typename InputType, typename OutputType>
-using TransformFunc =
-    std::function<rs_std::Result<rs_std::unit_t, rs_std::Vec<uint8_t>>(
-        SliceRef<const size_t> shape, SliceRef<const InputType> input,
-        SliceRef<const size_t> inembed, size_t istride,
-        SliceRef<OutputType> output, SliceRef<const size_t> onembed,
-        size_t ostride, const Handler& handler, size_t axis)>;
+using TransformFunc = std::function<rs::Result<rs::unit_t, rs::Vec<uint8_t>>(
+    SliceRef<const size_t> shape, SliceRef<const InputType> input,
+    SliceRef<const size_t> inembed, size_t istride, SliceRef<OutputType> output,
+    SliceRef<const size_t> onembed, size_t ostride, const Handler& handler,
+    size_t axis)>;
 
 template <typename Handler, typename InputType, typename OutputType,
           typename Num>
@@ -109,7 +107,7 @@ absl::StatusOr<std::vector<Num>> Transform(
 
 template <typename Handler, typename InOutType>
 using TransformInPlaceFunc =
-    std::function<rs_std::Result<rs_std::unit_t, rs_std::Vec<uint8_t>>(
+    std::function<rs::Result<rs::unit_t, rs::Vec<uint8_t>>(
         SliceRef<const size_t> shape, SliceRef<InOutType> inout,
         SliceRef<const size_t> nembed, size_t stride, const Handler& handler,
         size_t axis)>;
