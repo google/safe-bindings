@@ -13,7 +13,8 @@
 # - Otherwise only the bindings whose directories changed since BASE_SHA are
 #   built. A change to anything outside a binding directory, such as
 #   rust-toolchain.toml, .github/, ci/ or crubit_helpers/, builds every binding
-#   because it can affect all of them. Top-level documentation builds nothing.
+#   because it can affect all of them. Top-level documentation builds nothing,
+#   and jxl_bridge/ is temporarily skipped while it lacks a CMakeLists.txt.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,12 +43,26 @@ touched="$(git diff --name-only "${base}...${head}" |
   sed -E '/^(README\.md|CONTRIBUTING\.md|LICENSE)$/d' |
   cut -d/ -f1 | sort -u)"
 
+selected=()
 while IFS= read -r entry; do
-  if [[ -n "${entry}" && ! -f "${entry}/CMakeLists.txt" ]]; then
+  if [[ -z "${entry}" ]]; then
+    continue
+  fi
+  if [[ ! -f "${entry}/CMakeLists.txt" ]]; then
+    # jxl_bridge does not have an OSS CMake build yet; skip it rather than
+    # treating it as shared infrastructure that rebuilds every other binding.
+    if [[ "${entry}" == "jxl_bridge" ]]; then
+      continue
+    fi
     echo "${entry} is shared by all bindings; building every binding." >&2
     all_bindings | print_output
     exit 0
   fi
+  selected+=("${entry}")
 done <<<"${touched}"
 
-printf '%s\n' "${touched}" | print_output
+if (( ${#selected[@]} == 0 )); then
+  echo "bindings=[]"
+else
+  printf '%s\n' "${selected[@]}" | print_output
+fi
