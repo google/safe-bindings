@@ -19,7 +19,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/vec.h"
 #include "converters.h"
 #include "file.h"
 #include "reader.h"
