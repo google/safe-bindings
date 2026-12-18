@@ -350,6 +350,259 @@ TEST(FrameApiTest, ChunkDecoderStreamingRoundTrip) {
   ASSERT_THAT(decompressed, Eq(original));
 }
 
+namespace {
+
+void AppendLe32(uint32_t value, std::string& out) {
+  out.push_back(static_cast<char>(value & 0xffu));
+  out.push_back(static_cast<char>((value >> 8) & 0xffu));
+  out.push_back(static_cast<char>((value >> 16) & 0xffu));
+  out.push_back(static_cast<char>((value >> 24) & 0xffu));
+}
+
+std::string MakeSkippableFrame(uint32_t magic, absl::string_view payload) {
+  std::string frame;
+  frame.reserve(8 + payload.size());
+  AppendLe32(magic, frame);
+  AppendLe32(static_cast<uint32_t>(payload.size()), frame);
+  frame.append(payload.data(), payload.size());
+  return frame;
+}
+
+absl::StatusOr<std::string> EncodeFrame(absl::string_view input,
+                                        const frame::FrameInfo& info = {}) {
+  absl::StatusOr<frame::MemEncoder> encoder =
+      frame::MemEncoder::WithFrameInfo(info);
+  if (!encoder.ok()) {
+    return encoder.status();
+  }
+  encoder->Write(input);
+  absl::StatusOr<VecU8> finished = std::move(*encoder).Finish();
+  if (!finished.ok()) {
+    return finished.status();
+  }
+  return std::string(StringViewFromVecU8(*finished));
+}
+
+absl::StatusOr<std::string> DrainChunkDecoder(frame::ChunkDecoder& decoder,
+                                              size_t read_size) {
+  std::string buffer(read_size, '\0');
+  std::string out;
+  while (true) {
+    absl::StatusOr<size_t> bytes_read = decoder.Read(absl::MakeSpan(buffer));
+    if (!bytes_read.ok()) {
+      return bytes_read.status();
+    }
+    if (*bytes_read == 0) {
+      return out;
+    }
+    out.append(buffer.data(), *bytes_read);
+  }
+}
+
+class ChunkDecoderSplitTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(ChunkDecoderSplitTest, DecodesSplitHeaderAndBlocksWithChecksums) {
+  std::string original;
+  for (int i = 0; i < 64; ++i) {
+    absl::StrAppend(&original, "chunk-", i, "-payload;");
+  }
+  frame::FrameInfo info = {};
+  info.block_size = frame::BlockSize::kMax64KB;
+  info.content_size = original.size();
+  info.block_checksums = true;
+  info.content_checksum = true;
+  absl::StatusOr<std::string> compressed = EncodeFrame(original, info);
+  ASSERT_THAT(compressed, IsOk());
+
+  frame::ChunkDecoder decoder;
+  std::string decompressed;
+  size_t offset = 0;
+  for (absl::string_view chunk : StrSplit(*compressed, ByLength(GetParam()))) {
+    decoder.AppendInput(chunk);
+    absl::StatusOr<std::string> part = DrainChunkDecoder(decoder, 17);
+    ASSERT_THAT(part, IsOk()) << "at offset=" << offset;
+    decompressed.append(*part);
+    offset += chunk.size();
+  }
+  EXPECT_EQ(decompressed, original);
+}
+
+INSTANTIATE_TEST_SUITE_P(ChunkSizes, ChunkDecoderSplitTest,
+                         testing::Values(1, 5),
+                         [](const testing::TestParamInfo<size_t>& info) {
+                           return absl::StrCat("Bytes", info.param);
+                         });
+
+}  // namespace
+
+TEST(FrameApiTest, ChunkDecoderDrainsBufferedOutputAcrossSmallReads) {
+  std::string original(512, '\0');
+  for (size_t i = 0; i < original.size(); ++i) {
+    original[i] = static_cast<char>('a' + (i % 26));
+  }
+  absl::StatusOr<std::string> compressed = EncodeFrame(original);
+  ASSERT_THAT(compressed, IsOk());
+  ASSERT_GT(compressed->size(), 4);
+
+  // Feed the header and block before the 4-byte EndMark arrives so the inner
+  // input cursor empties while 384 decoded bytes remain buffered.
+  frame::ChunkDecoder decoder;
+  decoder.AppendInput(
+      absl::string_view(*compressed).substr(0, compressed->size() - 4));
+  EXPECT_THAT(decoder.Read(absl::Span<char>()), IsOkAndHolds(0));
+  EXPECT_THAT(DrainChunkDecoder(decoder, 128), IsOkAndHolds(original));
+
+  decoder.AppendInput(
+      absl::string_view(*compressed).substr(compressed->size() - 4));
+  EXPECT_THAT(DrainChunkDecoder(decoder, 128), IsOkAndHolds(""));
+}
+
+TEST(FrameApiTest, ChunkDecoderSkipsSkippableFrames) {
+  absl::StatusOr<std::string> frame1 = EncodeFrame("alpha-");
+  absl::StatusOr<std::string> frame2 = EncodeFrame("beta");
+  ASSERT_THAT(frame1, IsOk());
+  ASSERT_THAT(frame2, IsOk());
+
+  const std::string stream =
+      absl::StrCat(MakeSkippableFrame(0x184d2a50u, "leading-metadata"), *frame1,
+                   MakeSkippableFrame(0x184d2a55u, ""), *frame2,
+                   MakeSkippableFrame(0x184d2a5fu, "trailing"));
+
+  frame::ChunkDecoder decoder;
+  std::string decompressed;
+  size_t offset = 0;
+  for (absl::string_view chunk : StrSplit(stream, ByLength(3))) {
+    decoder.AppendInput(chunk);
+    absl::StatusOr<std::string> part = DrainChunkDecoder(decoder, 64);
+    ASSERT_THAT(part, IsOk()) << "at offset=" << offset;
+    decompressed.append(*part);
+    offset += chunk.size();
+  }
+  EXPECT_EQ(decompressed, "alpha-beta");
+
+  // Feed the full stream at once so draining must continue past both the
+  // non-empty leading and empty middle skippable frames without returning 0.
+  frame::ChunkDecoder whole_stream_decoder;
+  whole_stream_decoder.AppendInput(stream);
+  EXPECT_THAT(DrainChunkDecoder(whole_stream_decoder, 64),
+              IsOkAndHolds("alpha-beta"));
+}
+
+TEST(FrameApiTest, ChunkDecoderReadsConcatenatedFrames) {
+  const std::string part1(40, '1');
+  const std::string part2(40, '2');
+  frame::FrameInfo first_info = {};
+  first_info.block_size = frame::BlockSize::kMax256KB;
+  first_info.block_mode = frame::BlockMode::kLinked;
+  frame::FrameInfo second_info = {};
+  second_info.block_size = frame::BlockSize::kMax64KB;
+  second_info.block_mode = frame::BlockMode::kIndependent;
+
+  absl::StatusOr<std::string> empty_frame = EncodeFrame("");
+  absl::StatusOr<std::string> frame1 = EncodeFrame(part1, first_info);
+  absl::StatusOr<std::string> frame2 = EncodeFrame(part2, second_info);
+  ASSERT_THAT(empty_frame, IsOk());
+  ASSERT_THAT(frame1, IsOk());
+  ASSERT_THAT(frame2, IsOk());
+
+  frame::ChunkDecoder decoder;
+  decoder.AppendInput(absl::StrCat(*empty_frame, *frame1, *frame2));
+  EXPECT_THAT(DrainChunkDecoder(decoder, 1024),
+              IsOkAndHolds(absl::StrCat(part1, part2)));
+
+  // Drain frame1 before its 4-byte EndMark arrives, then queue the EndMark
+  // with frame2 so Read must continue past the zero-output trailing footer.
+  constexpr size_t kEndMarkSize = 4;
+  ASSERT_GT(frame1->size(), kEndMarkSize);
+  absl::string_view frame1_view = *frame1;
+  const size_t footer_offset = frame1_view.size() - kEndMarkSize;
+  frame::ChunkDecoder split_decoder;
+  split_decoder.AppendInput(frame1_view.substr(0, footer_offset));
+  EXPECT_THAT(DrainChunkDecoder(split_decoder, 1024), IsOkAndHolds(part1));
+  split_decoder.AppendInput(
+      absl::StrCat(frame1_view.substr(footer_offset), *frame2));
+  EXPECT_THAT(DrainChunkDecoder(split_decoder, 1024), IsOkAndHolds(part2));
+}
+
+TEST(FrameApiTest, ChunkDecoderCompactsLargeQueuedInput) {
+  constexpr size_t kCompactThreshold = 64 * 1024;
+  constexpr size_t kFirstSize = 80 * 1024;
+  constexpr size_t kEndMarkSize = 4;
+
+  // Deterministic pseudo-random input produces a single uncompressed block
+  // larger than the 64 KiB compaction threshold when using kMax256KB.
+  std::string first_plain(kFirstSize, '\0');
+  uint32_t state = 0x9e3779b9u;
+  for (char& c : first_plain) {
+    state = state * 1664525u + 1013904223u;
+    c = static_cast<char>(state >> 24);
+  }
+  constexpr absl::string_view kSecondPlain = "tail frame after compaction";
+  constexpr absl::string_view kThirdPlain = "frame after drain reset";
+
+  frame::FrameInfo first_info = {};
+  first_info.block_size = frame::BlockSize::kMax256KB;
+  absl::StatusOr<std::string> frame1 = EncodeFrame(first_plain, first_info);
+  absl::StatusOr<std::string> frame2 = EncodeFrame(kSecondPlain);
+  absl::StatusOr<std::string> frame3 = EncodeFrame(kThirdPlain);
+  ASSERT_THAT(frame1, IsOk());
+  ASSERT_THAT(frame2, IsOk());
+  ASSERT_THAT(frame3, IsOk());
+  // Ensure the first frame's header and block alone reach 64 KiB and make up at
+  // least half of the queued bytes while its EndMark and frame2 remain.
+  ASSERT_GE(frame1->size(), kCompactThreshold + kEndMarkSize);
+  ASSERT_GE(frame1->size() - kEndMarkSize, frame2->size() + kEndMarkSize);
+
+  frame::ChunkDecoder decoder;
+  decoder.AppendInput(absl::StrCat(*frame1, *frame2));
+
+  // A partial read consumes frame1's header and single block, leaving its
+  // EndMark and frame2 queued and triggering prefix compaction.
+  std::string first_out(1024, '\0');
+  ASSERT_THAT(decoder.Read(absl::MakeSpan(first_out)),
+              IsOkAndHolds(first_out.size()));
+
+  absl::StatusOr<std::string> rest = DrainChunkDecoder(decoder, 4096);
+  ASSERT_THAT(rest, IsOk());
+  EXPECT_EQ(absl::StrCat(first_out, *rest),
+            absl::StrCat(first_plain, kSecondPlain));
+
+  // Verify decoding continues cleanly after draining releases the oversized
+  // pending buffer.
+  decoder.AppendInput(*frame3);
+  EXPECT_THAT(DrainChunkDecoder(decoder, 64), IsOkAndHolds(kThirdPlain));
+}
+
+TEST(FrameApiTest, ChunkDecoderRejectsInvalidInputAndLatchesError) {
+  std::string out(64, '\0');
+
+  frame::ChunkDecoder bad_magic_decoder;
+  bad_magic_decoder.AppendInput(std::string(7, '\0'));
+  EXPECT_THAT(bad_magic_decoder.Read(absl::Span<char>()), IsOkAndHolds(0));
+  EXPECT_THAT(bad_magic_decoder.Read(absl::MakeSpan(out)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(bad_magic_decoder.Read(absl::Span<char>()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(bad_magic_decoder.Read(absl::MakeSpan(out)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  frame::FrameInfo info = {};
+  info.block_size = frame::BlockSize::kMax64KB;
+  absl::StatusOr<std::string> valid = EncodeFrame("ok", info);
+  ASSERT_THAT(valid, IsOk());
+  bad_magic_decoder.AppendInput(*valid);
+  EXPECT_THAT(bad_magic_decoder.Read(absl::MakeSpan(out)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_GE(valid->size(), 7);
+  std::string oversized = valid->substr(0, 7);
+  AppendLe32(64 * 1024 + 1, oversized);
+
+  frame::ChunkDecoder oversized_decoder;
+  oversized_decoder.AppendInput(oversized);
+  EXPECT_THAT(oversized_decoder.Read(absl::MakeSpan(out)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(FrameApiTest, MaximumOutputSize) {
   absl::string_view original =
       "Test data. Test data. Test data. Test data. Test data. Test data.";
