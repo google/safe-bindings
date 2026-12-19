@@ -2,7 +2,9 @@
 // BufferedZipArchive and FsZipArchive manually.
 
 use crate::callback_reader::CallbackReader;
-use crate::{BufferedZipFile, CallbackZipFile, FsZipFile, ZipEntryMetadata, ZipError};
+use crate::{
+    BufferedZipFile, CallbackZipFile, CompressionMethod, FsZipFile, ZipEntryMetadata, ZipError,
+};
 use std::fmt::{Debug, Formatter};
 use std::fs::File;
 use std::io::{Cursor, IoSliceMut, Read, Seek, SeekFrom};
@@ -755,8 +757,16 @@ fn get_file_by_index_impl<'a, R: Read + Seek>(
 ) -> Result<WrappedZipFile<'a, R>, ZipError> {
     let reader =
         reader.as_mut().ok_or_else(|| ZipError::failed_precondition("Zip archive is not open"))?;
-    let result = if raw { reader.by_index_raw(index) } else { reader.by_index(index) };
-    result.map_err(ZipError::from_zip_error)
+    let file = if raw { reader.by_index_raw(index) } else { reader.by_index(index) }
+        .map_err(ZipError::from_zip_error)?;
+    // zip 9.9+ constructs decompressors lazily on first read; eagerly reject
+    // unsupported compression methods at open time for non-raw entries so
+    // callers get `Unimplemented` from `get_file_by_index`.
+    if !raw && CompressionMethod::from_zip_crate(file.compression()) == CompressionMethod::Unsupported
+    {
+        return Err(ZipError::unimplemented("Compression method not supported"));
+    }
+    Ok(file)
 }
 
 /// Shared body of `read_next_file` / `read_next_file_with_compressed_size` for
@@ -797,7 +807,18 @@ fn read_next_file_impl<'a, R: Read>(
         None => zip::read::read_zipfile_from_stream(reader),
     };
     match result {
-        Ok(Some(file)) => Ok(Some(file)),
+        Ok(Some(file)) => {
+            // zip 9.9+ constructs decompressors lazily on first read; eagerly
+            // reject unsupported compression methods here and poison the stream
+            // so the caller cannot advance into the entry's untrusted payload.
+            if CompressionMethod::from_zip_crate(file.compression())
+                == CompressionMethod::Unsupported
+            {
+                *poisoned = true;
+                return Err(ZipError::unimplemented("Compression method not supported"));
+            }
+            Ok(Some(file))
+        }
         Ok(None) => {
             *finished = true;
             Ok(None)
