@@ -9,13 +9,13 @@
 
 #include "crubit/rust.h"
 
-#include "crubit_helpers/string_conversions.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/slice_ref.h"
 #include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
 
 namespace security::exif_bridge {
 namespace {
