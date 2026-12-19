@@ -4,11 +4,11 @@
 #include <string>
 #include <utility>
 
-#include "crubit_helpers/string_conversions.h"
 #include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/str_ref.h"
 #include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
 
 // Workaround for Crubit bug with serde re-exports (b/262052635).
 // Required here because this test includes the generated rust bindings header
