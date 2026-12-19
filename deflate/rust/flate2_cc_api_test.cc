@@ -2,7 +2,6 @@
 #include <string>
 #include <utility>
 
-#include "crubit_helpers/string_conversions.h"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
@@ -14,6 +13,7 @@
 #include "support/rs_std/result.h"
 #include "support/rs_std/unit.h"
 #include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
 #include "gzip_test_util.h"
 #include "crubit/rust.h"
 
