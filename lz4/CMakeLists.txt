@@ -82,6 +82,7 @@ target_link_libraries(lz4_test PRIVATE
   lz4
   crubit_helpers
   absl::absl_log
+  absl::fixed_array
   absl::status
   absl::status_matchers
   absl::statusor
@@ -95,6 +96,7 @@ gtest_discover_tests(lz4_test TEST_PREFIX "lz4_test.")
 add_executable(lz4frame_test lz4frame_test.cc)
 target_link_libraries(lz4frame_test PRIVATE
   lz4frame
+  absl::fixed_array
   absl::strings
   GTest::gtest_main
 )
@@ -110,3 +112,11 @@ target_link_libraries(lz4_flex_wrapper_binding_test PRIVATE
   GTest::gtest_main
 )
 gtest_discover_tests(lz4_flex_wrapper_binding_test TEST_PREFIX "lz4_flex_wrapper_binding_test.")
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+add_test(
+  NAME lz4_rust_test
+  COMMAND "${CARGO_EXECUTABLE}" test
+    --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo_test"
+)

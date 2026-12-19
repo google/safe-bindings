@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 #include "absl/types/span.h"
 #include "support/rs/result.h"
@@ -17,8 +18,38 @@ using rust::frame::FrameDecoder;
 namespace {
 
 rs::SliceRef<const uint8_t> ToConstSlice(const void* data, size_t size) {
+  if (size == 0) {
+    return rs::SliceRef<const uint8_t>();
+  }
   return rs::SliceRef<const uint8_t>(
       absl::Span<const uint8_t>(static_cast<const uint8_t*>(data), size));
+}
+
+// Wraps a caller-provided output buffer as a mutable Rust slice. Callers may
+// pass uninitialized output storage; Rust callees must only write to this slice
+// and never read from it or forward it to APIs that assume initialization
+// (UCG#414).
+rs::SliceRef<uint8_t> ToMutSlice(void* data, size_t size) {
+  if (size == 0) {
+    return rs::SliceRef<uint8_t>();
+  }
+  return rs::SliceRef<uint8_t>(
+      absl::Span<uint8_t>(static_cast<uint8_t*>(data), size));
+}
+
+// Returns true when the non-empty byte ranges [src, src + src_len) and
+// [dst, dst + dst_len) overlap, without overflowing uintptr_t.
+bool BuffersOverlap(const void* src, size_t src_len, const void* dst,
+                    size_t dst_len) {
+  if (src_len == 0 || dst_len == 0) {
+    return false;
+  }
+  const uintptr_t src_start = reinterpret_cast<uintptr_t>(src);
+  const uintptr_t dst_start = reinterpret_cast<uintptr_t>(dst);
+  if (src_start <= dst_start) {
+    return dst_start - src_start < src_len;
+  }
+  return src_start - dst_start < dst_len;
 }
 
 }  // namespace
@@ -119,25 +150,30 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx, void* dstBuffer, size_t* dstSizePtr,
   size_t src_len = *srcSizePtr;
   size_t dst_len = *dstSizePtr;
 
-  if (src_len == 0 || dst_len == 0) {
-    *srcSizePtr = 0;
-    *dstSizePtr = 0;
-    return 1;
-  }
-  if (dstBuffer == nullptr || srcBuffer == nullptr) {
+  if ((dst_len > 0 && dstBuffer == nullptr) ||
+      (src_len > 0 && srcBuffer == nullptr)) {
     return static_cast<size_t>(-1);
   }
 
-  DecompressResult res =
-      dctx->decoder.decompress(ToConstSlice(srcBuffer, src_len), dst_len);
+  // Copy overlapping input into a call-scoped buffer so Rust never receives
+  // aliasing `&[u8]` and `&mut [u8]` slices and output writes cannot overwrite
+  // unread compressed bytes (such as later blocks or the frame footer).
+  std::vector<uint8_t> src_copy;
+  const void* effective_src = srcBuffer;
+  if (BuffersOverlap(srcBuffer, src_len, dstBuffer, dst_len)) {
+    const absl::Span<const uint8_t> src_span(
+        static_cast<const uint8_t*>(srcBuffer), src_len);
+    src_copy.assign(src_span.begin(), src_span.end());
+    effective_src = src_copy.data();
+  }
+
+  DecompressResult res = dctx->decoder.decompress(
+      ToConstSlice(effective_src, src_len), ToMutSlice(dstBuffer, dst_len));
   if (rust::frame::is_error(res.ret_hint)) {
     return res.ret_hint;
   }
 
-  if (!res.output.empty()) {
-    std::memcpy(dstBuffer, res.output.data(), res.output.size());
-  }
   *srcSizePtr = res.consumed_src;
-  *dstSizePtr = res.output.size();
+  *dstSizePtr = res.written_dst;
   return res.ret_hint;
 }

@@ -25,6 +25,7 @@ using security::crubit_helpers::StringViewFromVecU8;
 // NOTE(b/489126000): Restore Variant::Make() once OSS cargo-cpp_api_from_rust
 // enables Crubit's repr_c_enum_api_v2 feature.
 constexpr uint32_t kBlockSizeAuto = 0;
+constexpr uint32_t kBlockSizeMax64KB = 4;
 constexpr uint32_t kBlockSizeMax8MB = 8;
 constexpr uint32_t kBlockModeLinked = 1;
 
@@ -322,6 +323,101 @@ TEST(FrameApiTest, RejectsInvalidBlockModeForCompression) {
   EXPECT_FALSE(rust::frame::compress_frame(
                    SliceFromStringView("hello"), 1024, 4, 2, false, false)
                    .has_value());
+}
+
+TEST(FrameApiTest, FrameDecoderWritesDirectlyIntoCallerBuffer) {
+  constexpr absl::string_view kOriginal = "small payload";
+  constexpr uint8_t kSentinel = 0x5a;
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> encoded =
+      rust::frame::compress_frame(SliceFromStringView(kOriginal),
+                                              1024, 4, 0, false, false);
+  ASSERT_TRUE(encoded.has_value());
+  rs::Vec<uint8_t> compressed = std::move(encoded).value();
+
+  std::vector<uint8_t> output(1024 * 1024, kSentinel);
+  rust::frame::FrameDecoder frame_decoder =
+      rust::frame::FrameDecoder::new_();
+  rust::frame::DecompressResult result =
+      frame_decoder.decompress(absl::MakeConstSpan(compressed),
+                               rs::SliceRef<uint8_t>(absl::MakeSpan(output)));
+  EXPECT_EQ(result.ret_hint, 0);
+  EXPECT_EQ(result.consumed_src, compressed.size());
+  ASSERT_EQ(result.written_dst, kOriginal.size());
+  EXPECT_EQ(absl::string_view(reinterpret_cast<const char*>(output.data()),
+                              result.written_dst),
+            kOriginal);
+  EXPECT_EQ(output[result.written_dst], kSentinel);
+  EXPECT_EQ(output.back(), kSentinel);
+}
+
+TEST(FrameApiTest, ChunkFrameDecoderWritesDirectlyIntoCallerBuffer) {
+  constexpr absl::string_view kOriginal = "small payload";
+  constexpr uint8_t kSentinel = 0x5a;
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> encoded =
+      rust::frame::compress_frame(SliceFromStringView(kOriginal),
+                                              1024, 4, 0, false, false);
+  ASSERT_TRUE(encoded.has_value());
+  rs::Vec<uint8_t> compressed = std::move(encoded).value();
+
+  rust::frame::ChunkFrameDecoder chunk_decoder =
+      rust::frame::ChunkFrameDecoder::new_();
+  chunk_decoder.append_input(absl::MakeConstSpan(compressed));
+
+  rs::Result<size_t, rs::Vec<uint8_t>> empty_out =
+      chunk_decoder.read(rs::SliceRef<uint8_t>());
+  ASSERT_TRUE(empty_out.has_value());
+  EXPECT_EQ(empty_out.value(), 0);
+
+  std::vector<uint8_t> output(1024 * 1024, kSentinel);
+  rs::Result<size_t, rs::Vec<uint8_t>> chunk_out =
+      chunk_decoder.read(rs::SliceRef<uint8_t>(absl::MakeSpan(output)));
+  ASSERT_TRUE(chunk_out.has_value());
+  ASSERT_EQ(chunk_out.value(), kOriginal.size());
+  EXPECT_EQ(absl::string_view(reinterpret_cast<const char*>(output.data()),
+                              chunk_out.value()),
+            kOriginal);
+  EXPECT_EQ(output[chunk_out.value()], kSentinel);
+  EXPECT_EQ(output.back(), kSentinel);
+}
+
+TEST(FrameApiTest, FrameDecoderStreamsFrameWithContentSizeHeader) {
+  constexpr absl::string_view kOriginal =
+      "Frame with 15-byte header including content size and checksums.";
+  rust::frame::FrameInfo info;
+  info.content_size = kOriginal.size();
+  rs::Result<rust::frame::BlockSize, rs::Vec<uint8_t>> block_size =
+      rust::frame::BlockSize::from_u32(kBlockSizeMax64KB);
+  ASSERT_TRUE(block_size.has_value());
+  info.block_size = std::move(block_size).value();
+  info.block_checksums = true;
+  info.content_checksum = true;
+  rust::frame::MemFrameEncoder encoder =
+      rust::frame::MemFrameEncoder::with_frame_info(std::move(info))
+          .value();
+  ASSERT_TRUE(encoder.write(SliceFromStringView(kOriginal)).has_value());
+  rs::Vec<uint8_t> compressed = std::move(encoder).finish().value();
+  ASSERT_EQ(
+      rust::frame::header_size(absl::MakeConstSpan(compressed)),
+      15);
+
+  rust::frame::FrameDecoder decoder =
+      rust::frame::FrameDecoder::new_();
+  std::string decompressed;
+  std::vector<uint8_t> out(1024, 0);
+  size_t hint = 1;
+  const absl::Span<const uint8_t> span = absl::MakeConstSpan(compressed);
+  for (size_t i = 0; i < span.size(); ++i) {
+    rust::frame::DecompressResult result = decoder.decompress(
+        span.subspan(i, 1), rs::SliceRef<uint8_t>(absl::MakeSpan(out)));
+    ASSERT_FALSE(rust::frame::is_error(result.ret_hint))
+        << "at byte " << i;
+    ASSERT_EQ(result.consumed_src, 1) << "at byte " << i;
+    decompressed.append(reinterpret_cast<const char*>(out.data()),
+                        result.written_dst);
+    hint = result.ret_hint;
+  }
+  EXPECT_EQ(hint, 0);
+  EXPECT_EQ(decompressed, kOriginal);
 }
 
 }  // namespace
