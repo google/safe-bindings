@@ -2,13 +2,13 @@
 #include <cstdint>
 #include <utility>
 
-#include "crubit_helpers/string_conversions.h"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
 #include "support/rs_std/result.h"
 #include "support/rs_std/slice_ref.h"
 #include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
 #include "crubit/rust.h"
 
 namespace rust {
