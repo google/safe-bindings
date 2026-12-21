@@ -465,6 +465,27 @@ fn attributes_well_formed(attributes: &str) -> bool {
     }
 }
 
+/// Checks how `markup`, the input from the start of a document type declaration, begins: with
+/// `<!DOCTYPE` written in uppercase, then whitespace, then a valid XML `Name`
+/// (https://www.w3.org/TR/xml/#NT-doctypedecl). quick-xml accepts the keyword in any case, and
+/// without the whitespace or the name. Returns why it is malformed, if it is. The name ends at
+/// whitespace, '[' or '>'.
+fn malformed_doctype_start(markup: &str) -> Option<&'static str> {
+    let is_whitespace = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let Some(after_keyword) = markup.strip_prefix("<!DOCTYPE") else {
+        return Some("Document type declaration not in uppercase");
+    };
+    let name = after_keyword.trim_start_matches(is_whitespace);
+    if name.len() == after_keyword.len() {
+        return Some("No whitespace after \"<!DOCTYPE\"");
+    }
+    let name_end = name.find(|c| c == '[' || c == '>' || is_whitespace(c)).unwrap_or(name.len());
+    if !is_valid_name(&name[..name_end]) {
+        return Some("Document type declaration name not valid");
+    }
+    None
+}
+
 /// [Attributes] wraps `QuickAttributes` to allow bridging into C++.
 /// See https://docs.rs/quick-xml/latest/quick_xml/events/attributes/struct.Attributes.html for the
 /// wrapped type.
@@ -799,6 +820,10 @@ pub struct QuickReader<'a> {
     bom_len: usize,
     last_event_span: Span,
     last_error_position: usize,
+    // The input, to check how markup is written.
+    source: &'a str,
+    // Whether a document type declaration was read.
+    doctype_seen: bool,
 }
 
 /// A dummy-default implementation that should not be used from the Rust side.
@@ -815,6 +840,8 @@ impl<'a> Default for QuickReader<'a> {
             bom_len: 0,
             last_event_span: Span::default(),
             last_error_position: 0,
+            source: "",
+            doctype_seen: false,
         }
     }
 }
@@ -915,6 +942,8 @@ impl<'a> QuickReader<'a> {
             bom_len,
             last_event_span: Span::default(),
             last_error_position: 0,
+            source,
+            doctype_seen: false,
         })
     }
 
@@ -1012,6 +1041,26 @@ impl<'a> QuickReader<'a> {
                             self.last_error_position = begin;
                             return Err(XmlError::invalid_argument("\"]]>\" in text"));
                         }
+                    }
+                    Event::DocType(_) if self.reject_malformed_markup => {
+                        // The document type declaration must also be at most once, and before the
+                        // root element (https://www.w3.org/TR/xml/#NT-prolog). quick-xml accepts it
+                        // anywhere.
+                        let rest = self.source.get(begin..).unwrap_or_default();
+                        let message = if let Some(message) = malformed_doctype_start(rest) {
+                            Some(message)
+                        } else if self.start_event_count > 0 {
+                            Some("Document type declaration after the root element starts")
+                        } else if self.doctype_seen {
+                            Some("Second document type declaration")
+                        } else {
+                            None
+                        };
+                        if let Some(message) = message {
+                            self.last_error_position = begin;
+                            return Err(XmlError::invalid_argument(message));
+                        }
+                        self.doctype_seen = true;
                     }
                     _ => {}
                 };
@@ -1662,6 +1711,20 @@ mod tests {
             ("<a><!-- a -- b --></a>", 10),
             ("<!-- ---------- --><a/>", 5),
             ("<!-- a ---><a/>", 7),
+            // A document type declaration in lowercase, inside or after the root element, or
+            // repeated.
+            ("<!doctype a><a/>", 0),
+            ("<a><!DOCTYPE a></a>", 3),
+            ("<a/><!DOCTYPE a>", 4),
+            ("<!DOCTYPE a><!DOCTYPE a><a/>", 12),
+            // A document type declaration without whitespace after "<!DOCTYPE".
+            ("<!DOCTYPEa><a/>", 0),
+            ("<!DOCTYPEa SYSTEM 'a.dtd'><a>&e;</a>", 0),
+            // A document type declaration without a valid name.
+            ("<!DOCTYPE [ ]><a/>", 0),
+            ("<!DOCTYPE 1 SYSTEM 'a.dtd'><a>&e;</a>", 0),
+            // After a byte order mark, which `begin` counts.
+            ("\u{FEFF}<!doctype a><a/>", 3),
             // A reference whose name is not valid.
             ("<a>x&a b;</a>", 4),
             ("<a>&1a;</a>", 3),
@@ -1676,6 +1739,11 @@ mod tests {
         for xml in [
             "<a>x]]&gt;y</a>",
             "<!-- a - b --><a/>",
+            "<!DOCTYPE a><!-- c --><a/>",
+            "<!DOCTYPE\na><a/>",
+            "<!DOCTYPE a[ ]><a/>",
+            "<!DOCTYPE a:b SYSTEM 'a.dtd'><a/>",
+            "\u{FEFF}<!DOCTYPE a><a/>",
             "<a>&:a;&a::b;</a>",
             "<a x='1' y=\"2\"\n\tz='\"'/>",
             "<a x='1'></a>",
