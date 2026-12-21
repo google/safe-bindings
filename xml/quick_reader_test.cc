@@ -166,6 +166,20 @@ TEST(QuickReaderTest, EntitiesInAttributeValues) {
   EXPECT_FALSE(opt_attribute->has_value());
 }
 
+// With `reject_malformed_markup`, a malformed reference in an attribute value
+// (here without ';') is an error (https://www.w3.org/TR/xml/#NT-AttValue).
+TEST(QuickReaderTest, MalformedReferenceInAttributeValue) {
+  absl::StatusOr<QuickReader> reader = QuickReader::CreateBorrowingWithConfig(
+      "<test x='blah&lt'/>", {.reject_malformed_markup = true});
+  ASSERT_THAT(reader, IsOk());
+
+  absl::StatusOr<QuickReader::Event> event = reader->NextEvent();
+  ASSERT_THAT(event, IsOk());
+  ASSERT_TRUE(std::holds_alternative<QuickReader::Start>(*event));
+  QuickReader::Start start = std::move(std::get<QuickReader::Start>(*event));
+  EXPECT_FALSE(start.attributes.NextAttribute().ok());
+}
+
 TEST(QuickReaderTest, TagNameInvalid) {
   static constexpr absl::string_view kXml = "<1foo:-bar><:-/></1foo:-bar>";
   absl::StatusOr<QuickReader> reader = QuickReader::CreateBorrowing(kXml);

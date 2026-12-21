@@ -50,6 +50,12 @@ class QuickReader {
     // If true, the `QuickReader` will always yield `xmlns` declarations as
     // attributes. This happens anyway if `ignore_namespaces` is `true`.
     bool yield_xmlns_attributes = false;
+    // If true, the `QuickReader` will reject markup that is not well-formed
+    // (https://www.w3.org/TR/xml/#dt-wellformed) but that quick-xml accepts, as
+    // expat does, e.g. an unescaped '&' in an attribute value, "]]>" in text,
+    // "--" in a comment, or an element or attribute name that is not a valid
+    // XML `Name`. If false, such markup is kept as written.
+    bool reject_malformed_markup = false;
   };
   // LINT.ThenChange(
   //     rust/quick_reader.rs:ReaderConfig,
@@ -503,7 +509,9 @@ struct QuickReader::DocType {
 
 // Represents an XML entity reference (e.g. "&lt;"). Invalid or illegal
 // character references cause NextEvent() to return an error instead of a
-// GeneralRef.
+// GeneralRef, and so do entity references whose name is not a valid XML `Name`
+// (https://www.w3.org/TR/xml/#NT-EntityRef) if
+// `Config::reject_malformed_markup` is set.
 struct QuickReader::GeneralRef {
   GeneralRef(QuickReader::Data data, std::string expanded)
       : data(std::move(data)), expanded(std::move(expanded)) {}
