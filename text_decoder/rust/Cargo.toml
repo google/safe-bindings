@@ -10,3 +10,6 @@ doctest = false
 
 [dependencies]
 encoding_rs = "0.8"
+
+[dev-dependencies]
+googletest = "0.14"

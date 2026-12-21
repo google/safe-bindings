@@ -35,7 +35,7 @@ pub fn decode_to_utf8(input: &[u8], encoding_name: &str) -> Result<String, Strin
 
 #[cfg(test)]
 mod tests {
-        use super::*;
+    use super::*;
     use googletest::prelude::*;
 
     #[gtest]
