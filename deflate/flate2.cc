@@ -5,7 +5,6 @@
 #include <optional>
 #include <utility>
 
-#include "crubit_helpers/string_conversions.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
@@ -14,6 +13,7 @@
 #include "support/rs_std/result.h"
 #include "support/rs_std/unit.h"
 #include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
 #include "crubit/rust.h"
 
 namespace security::deflate {

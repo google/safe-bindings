@@ -8,7 +8,6 @@
 #include <string>
 #include <utility>
 
-#include "crubit_helpers/string_conversions.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/die_if_null.h"
 #include "absl/status/status.h"
@@ -17,6 +16,7 @@
 #include "support/rs_std/result.h"
 #include "support/rs_std/str_ref.h"
 #include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
 #include "crubit/rust.h"
 
 namespace security::yaml {
