@@ -8,26 +8,39 @@
 #include <utility>
 #include <variant>
 
-#include "crubit_helpers/string_conversions.h"
-#include "crubit/rust.h"
 #include "absl/base/attributes.h"
 #include "absl/functional/function_ref.h"
 #include "absl/functional/overload.h"
-#include "absl/log/log.h"
+#include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "support/rs_std/option.h"
 #include "support/rs_std/result.h"
+#include "support/rs_std/slice_ref.h"
 #include "support/rs_std/str_ref.h"
 #include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
+#include "crubit/rust.h"
 
 namespace security::xml {
 
 namespace {
 
 using ::security::crubit_helpers::StringViewFromVecU8;
+
+// Converts a Crubit byte slice to a `string_view`, returning a null-backed
+// empty `string_view` when empty to match STL and Crubit conventions.
+absl::string_view StringViewFromSlice(
+    rs_std::SliceRef<const uint8_t> slice ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  if (slice.empty()) {
+    return absl::string_view();
+  }
+  return absl::string_view(reinterpret_cast<const char*>(slice.data()),
+                           slice.size());
+}
 
 rs_std::Vec<uint8_t>& ReturnCached(
     std::optional<rs_std::Vec<uint8_t>>& cache,
@@ -66,11 +79,11 @@ absl::Status XmlErrorToStatus(rust::XmlError err) {
 }
 
 absl::StatusOr<absl::string_view> ResolveNamespace(
-    const rs_std::Vec<uint8_t>& qualified_name,
+    rs_std::SliceRef<const uint8_t> qualified_name,
     std::optional<rs_std::Vec<uint8_t>>& cache,
     absl::FunctionRef<
         rs_std::Result<rust::ResolvedName, rust::XmlError>(
-            const rs_std::Vec<uint8_t>&)>
+            rs_std::SliceRef<const uint8_t>)>
         resolver) {
   if (!cache.has_value()) {
     rs_std::Result<rust::ResolvedName, rust::XmlError>
@@ -126,6 +139,7 @@ rust::ReaderConfig ToRustConfig(const QuickReader::Config& config) {
   result.ignore_namespaces = config.ignore_namespaces;
   result.expand_empty_elements = config.expand_empty_elements;
   result.yield_xmlns_attributes = config.yield_xmlns_attributes;
+  result.reject_malformed_markup = config.reject_malformed_markup;
   // LINT.ThenChange(
   //     rust/quick_reader.rs:ReaderConfig,
   //     quick_reader.h:ReaderConfig
@@ -160,9 +174,14 @@ std::optional<absl::string_view> QuickReader::Name::NamespacePrefix() &
 
 absl::StatusOr<absl::string_view> QuickReader::Name::ResolvedNamespace() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  if (reader_ == nullptr) {
+    return absl::FailedPreconditionError("Moved-from Name.");
+  }
   return ResolveNamespace(
-      ReturnCached(qualified_name_, [this]() { return event_.qname(); }),
-      resolved_namespace_, [this](const rs_std::Vec<uint8_t>& qualified_name) {
+      StringViewFromVecU8(
+          ReturnCached(qualified_name_, [this]() { return event_.qname(); })),
+      resolved_namespace_,
+      [this](rs_std::SliceRef<const uint8_t> qualified_name) {
         return reader_->resolve_tag(qualified_name);
       });
 }
@@ -173,29 +192,54 @@ bool QuickReader::Name::LocalNameValid() const {
 
 bool QuickReader::Name::PrefixValid() const { return event_.prefix_valid; }
 
-absl::StatusOr<QuickReader> QuickReader::Create(
-    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND) {
-  ASSIGN_OR_RETURN(rs_std::StrRef str_ref, ToStrRef(xml));
-  rs_std::Result<rust::QuickReader, rust::XmlError> reader =
-      rust::QuickReader::create(std::move(str_ref));
-  if (!reader.has_value()) {
-    return XmlErrorToStatus(std::move(reader).err());
+QuickReader& QuickReader::operator=(QuickReader&& other) noexcept {
+  if (this == &other) {
+    return *this;
   }
-  return QuickReader(xml, std::make_unique<rust::QuickReader>(
-                              std::move(reader).value()));
+  // Drop `reader_` before replacing `owned_xml_`, because `reader_` borrows a
+  // `&str` into `*owned_xml_` when created with `CreateOwning*`.
+  reader_.reset();
+  owned_xml_ = std::move(other.owned_xml_);
+  xml_ = other.xml_;
+  reader_ = std::move(other.reader_);
+  other.xml_ = absl::string_view();
+  return *this;
 }
 
-absl::StatusOr<QuickReader> QuickReader::CreateWithConfig(
-    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND, Config config) {
-  ASSIGN_OR_RETURN(rs_std::StrRef str_ref, ToStrRef(xml));
+absl::StatusOr<QuickReader> QuickReader::CreateInternal(
+    std::unique_ptr<const std::string> owned_xml, absl::string_view xml,
+    Config config) {
+  ABSL_ASSIGN_OR_RETURN(rs_std::StrRef str_ref, ToStrRef(xml));
   rs_std::Result<rust::QuickReader, rust::XmlError> reader =
       rust::QuickReader::create_with_config(std::move(str_ref),
                                                     ToRustConfig(config));
   if (!reader.has_value()) {
     return XmlErrorToStatus(std::move(reader).err());
   }
-  return QuickReader(xml, std::make_unique<rust::QuickReader>(
-                              std::move(reader).value()));
+  return QuickReader(
+      std::move(owned_xml), xml,
+      std::make_unique<rust::QuickReader>(std::move(reader).value()));
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateOwning(std::string xml) {
+  return CreateOwningWithConfig(std::move(xml), Config{});
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateOwningWithConfig(std::string xml,
+                                                                Config config) {
+  auto owned_xml = std::make_unique<const std::string>(std::move(xml));
+  absl::string_view xml_view = *owned_xml;
+  return CreateInternal(std::move(owned_xml), xml_view, config);
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateBorrowing(
+    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  return CreateBorrowingWithConfig(xml, Config{});
+}
+
+absl::StatusOr<QuickReader> QuickReader::CreateBorrowingWithConfig(
+    absl::string_view xml ABSL_ATTRIBUTE_LIFETIME_BOUND, Config config) {
+  return CreateInternal(/*owned_xml=*/nullptr, xml, config);
 }
 
 absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
@@ -222,21 +266,17 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
       std::optional<absl::string_view> inner_xml;
       std::optional<absl::string_view> outer_xml;
       if (opt_range.has_value()) {
-        ASSIGN_OR_RETURN(Substrings substrings,
-                         RangeToString(std::move(*opt_range), xml_));
+        ABSL_ASSIGN_OR_RETURN(Substrings substrings,
+                              RangeToString(std::move(*opt_range), xml_));
         inner_xml = substrings.inner;
         outer_xml = substrings.outer;
       }
       rust::Attributes attrs = event.attrs();
       bool self_closing =
           event.event_type().tag == rust::EventType::Tag::Empty;
-      auto result =
-          Start{.name = Name(std::move(event), reader_.get()),
-                .attributes = Attributes(std::move(attrs), reader_.get()),
-                .inner_xml = inner_xml,
-                .outer_xml = outer_xml,
-                .self_closing = self_closing};
-      return result;
+      return Start(Name(std::move(event), reader_.get()),
+                   Attributes(std::move(attrs), reader_.get()), inner_xml,
+                   outer_xml, self_closing);
     }
     case rust::EventType::Tag::End:
       return End{.name = Name(std::move(event), reader_.get())};
@@ -253,10 +293,8 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
     case rust::EventType::Tag::DocType:
       return DocType{.data = Data(std::move(event))};
     case rust::EventType::Tag::GeneralRef: {
-      std::string expanded(StringViewFromVecU8(event.expanded_entity));
-      Data data(std::move(event));
-      return GeneralRef{.data = std::move(data),
-                        .expanded = std::move(expanded)};
+      std::string expanded(StringViewFromSlice(event.expanded_entity()));
+      return GeneralRef(Data(std::move(event)), std::move(expanded));
     }
     case rust::EventType::Tag::Eof:
       return Eof{};
@@ -264,8 +302,8 @@ absl::StatusOr<QuickReader::Event> QuickReader::NextEvent()
   // If this is reached, the event value is likely invalid and undefined
   // behaviour might be triggering. Following go/logging#severity, this
   // means the need to abort.
-  LOG(FATAL) << "Invalid event type: "
-             << static_cast<int>(event.event_type().tag);
+  ABSL_LOG(FATAL) << "Invalid event type: "
+                  << static_cast<int>(event.event_type().tag);
 }
 
 QuickReader::Span QuickReader::LastEventSpan() const {
@@ -279,33 +317,39 @@ size_t QuickReader::LastErrorPosition() const {
 
 absl::string_view QuickReader::Attribute::QualifiedName() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  // `attribute_` already owns the key and value, so view them without copying.
-  return StringViewFromVecU8(attribute_.key);
+  return StringViewFromSlice(attribute_.key());
 }
 
 absl::string_view QuickReader::Attribute::LocalName() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(
-      ReturnCached(local_name_, [this]() { return attribute_.local_name(); }));
+  return StringViewFromSlice(attribute_.local_name());
 }
 
 std::optional<absl::string_view> QuickReader::Attribute::NamespacePrefix() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return ReturnCachedOptional(
-      namespace_prefix_, [this]() { return attribute_.namespace_prefix(); });
+  std::optional<rs_std::SliceRef<const uint8_t>> prefix =
+      attribute_.namespace_prefix();
+  if (!prefix.has_value()) {
+    return std::nullopt;
+  }
+  return StringViewFromSlice(*prefix);
 }
 
 absl::StatusOr<absl::string_view> QuickReader::Attribute::ResolvedNamespace() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return ResolveNamespace(attribute_.key, resolved_namespace_,
-                          [this](const rs_std::Vec<uint8_t>& qualified_key) {
-                            return reader_->resolve_attribute(qualified_key);
-                          });
+  if (reader_ == nullptr) {
+    return absl::FailedPreconditionError("Moved-from Attribute.");
+  }
+  return ResolveNamespace(
+      attribute_.key(), resolved_namespace_,
+      [this](rs_std::SliceRef<const uint8_t> qualified_key) {
+        return reader_->resolve_attribute(qualified_key);
+      });
 }
 
 absl::string_view QuickReader::Attribute::Value() &
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  return StringViewFromVecU8(attribute_.value);
+  return StringViewFromSlice(attribute_.value());
 }
 
 bool QuickReader::Attribute::LocalNameValid() const {

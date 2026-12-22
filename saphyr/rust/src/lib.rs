@@ -1,12 +1,10 @@
 #[macro_use]
 mod macros;
 mod iterator;
-mod json;
 mod node_owned;
 mod node_view;
 
 pub use crate::iterator::YamlIterator;
-pub use crate::json::convert_yaml_to_json;
 pub use crate::node_owned::NodeOwned;
 pub use crate::node_view::NodeView;
 use ordered_float::OrderedFloat;

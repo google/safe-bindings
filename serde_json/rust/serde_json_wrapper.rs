@@ -15,6 +15,10 @@
 //! values. C++ users must ensure references are not reused after mutation/destruction.
 
 use ref_cast::RefCast;
+use serde::Serialize;
+use serde_json::ser::Formatter;
+use serde_json::Serializer;
+use std::io::{self, Write};
 use std::ops::{Index, IndexMut};
 
 pub type Status = Result<(), String>;
@@ -52,6 +56,40 @@ pub fn parse(data: &[u8]) -> StatusOr<Value> {
 
 type ToStringResult = String;
 
+/// A custom JSON formatter that inserts spaces after colons and commas.
+struct SpacedFormatter;
+
+impl Formatter for SpacedFormatter {
+    fn begin_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        writer.write_all(b": ")
+    }
+
+    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+}
+
 /// Formatting options for `ToString`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,22 +99,29 @@ pub struct ToStringOptions {
     pub sort_keys: bool,
     /// If true, appends a trailing `\n` to the serialized JSON string.
     pub trailing_newline: bool,
+    /// If true, inserts spaces after `:` and `,` (e.g. `{"a": 1, "b": [2, 3]}`).
+    pub spaced: bool,
 }
 
-/// Serializes the given [Value] to a string of JSON.
-#[crubit_annotate::cpp_name("ToString")]
-pub fn to_string(value: &Value) -> ToStringResult {
-    to_string_with_options(value, ToStringOptions::default())
-}
-
-/// Serializes the given [Value] to a compact string of JSON according to `options` without
-/// mutating `value`.
-#[must_use]
+/// Formatting options for `ToStringPretty`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[crubit_annotate::must_bind]
-#[crubit_annotate::cpp_name("ToString")]
-pub fn to_string_with_options(value: &Value, options: ToStringOptions) -> ToStringResult {
+pub struct ToStringPrettyOptions {
+    /// If true, reorders entries in all nested objects alphabetically before serializing.
+    pub sort_keys: bool,
+    /// If true, appends a trailing `\n` to the serialized JSON string.
+    pub trailing_newline: bool,
+}
+
+fn serialize_value(
+    value: &Value,
+    sort_keys: bool,
+    trailing_newline: bool,
+    format: impl FnOnce(&serde_json::Value) -> serde_json::Result<String>,
+) -> ToStringResult {
     let mut sorted_value;
-    let target = if options.sort_keys {
+    let target = if sort_keys {
         sorted_value = value.clone();
         sorted_value.sort_all_objects();
         &sorted_value.value
@@ -86,36 +131,95 @@ pub fn to_string_with_options(value: &Value, options: ToStringOptions) -> ToStri
     // Serialization can fail if:
     // - the value is not valid JSON, e.g. contains non-string keys or infinite numbers -->
     //   impossible for serde_json::Value, which represents any _valid_ JSON value
-    // - the underlying buffer errors on write --> impossible for `String`
-    let mut serialized =
-        serde_json::to_string(target).expect("Value is guaranteed to be serializable to JSON");
-    if options.trailing_newline {
+    // - the underlying buffer errors on write --> impossible for `Vec<u8>` / `String`
+    let mut serialized = format(target).expect("Value is guaranteed to be serializable to JSON");
+    if trailing_newline {
         serialized.push('\n');
     }
     serialized
 }
 
+/// Serializes the given [Value] to a string of JSON.
+#[crubit_annotate::cpp_name("ToString")]
+pub fn to_string(value: &Value) -> ToStringResult {
+    to_string_with_options(value, ToStringOptions::default())
+}
+
+/// Serializes the given [Value] to a single-line string of JSON according to `options` without
+/// mutating `value`.
+#[must_use]
+#[crubit_annotate::must_bind]
+#[crubit_annotate::cpp_name("ToString")]
+pub fn to_string_with_options(value: &Value, options: ToStringOptions) -> ToStringResult {
+    serialize_value(value, options.sort_keys, options.trailing_newline, |target| {
+        if options.spaced {
+            let mut buf = Vec::with_capacity(128);
+            let mut serializer = Serializer::with_formatter(&mut buf, SpacedFormatter);
+            target.serialize(&mut serializer)?;
+            Ok(String::from_utf8(buf).expect("serde_json always produces valid UTF-8"))
+        } else {
+            serde_json::to_string(target)
+        }
+    })
+}
+
 /// Serializes the given [Value] to a pretty-printed string of JSON.
 #[crubit_annotate::cpp_name("ToStringPretty")]
 pub fn to_string_pretty(value: &Value) -> ToStringResult {
-    // Serialization can fail if:
-    // - the value is not valid JSON, e.g. contains non-string keys or infinite numbers -->
-    //   impossible for serde_json::Value, which represents any _valid_ JSON value
-    // - the underlying buffer errors on write --> impossible for `String`
-    serde_json::to_string_pretty(&value.value)
-        .expect("Value is guaranteed to be serializable to JSON")
+    to_string_pretty_with_options(value, ToStringPrettyOptions::default())
+}
+
+/// Serializes the given [Value] to a pretty-printed string of JSON according to `options` without
+/// mutating `value`.
+#[must_use]
+#[crubit_annotate::must_bind]
+#[crubit_annotate::cpp_name("ToStringPretty")]
+pub fn to_string_pretty_with_options(
+    value: &Value,
+    options: ToStringPrettyOptions,
+) -> ToStringResult {
+    serialize_value(
+        value,
+        options.sort_keys,
+        options.trailing_newline,
+        serde_json::to_string_pretty,
+    )
+}
+
+/// The JSON value category of a [Value].
+///
+/// Signed integers and non-negative integers that fit in `i64` (`0..=i64::MAX`) classify as
+/// [`ValueType::Int64`]; [`ValueType::Uint64`] is returned only for unsigned integers exceeding
+/// `i64::MAX`, and [`ValueType::Double`] is returned for floating-point numbers.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[crubit_annotate::must_bind]
+#[crubit_annotate::cpp_enum(kind = "enum class")]
+pub struct ValueType(u8);
+
+#[allow(non_upper_case_globals)]
+impl ValueType {
+    pub const Null: Self = Self(0);
+    pub const Bool: Self = Self(1);
+    pub const Int64: Self = Self(2);
+    pub const Uint64: Self = Self(3);
+    pub const Double: Self = Self(4);
+    pub const String: Self = Self(5);
+    pub const Array: Self = Self(6);
+    pub const Object: Self = Self(7);
 }
 
 /// A JSON value.
 ///
 /// # UTF-8
 ///
-/// This stores strings as UTF-8. All methods working with strings, accept `&[u8]` and do a lossy
+/// This stores strings as UTF-8. Most methods working with strings accept `&[u8]` and do a lossy
 /// conversion to a UTF-8 string internally. This avoids panics and makes the common case easy to
 /// use from C++. But it could lead to (a) incorrect/unexpected behavior and (b) it incurs an
 /// allocation when the given string is not UTF-8.
 ///
-/// If you expect to with non-UTF-8 data, validate it manually before passing it to this library.
+/// Use [Value::from_utf8] to construct a string with strict UTF-8 validation, or validate
+/// non-UTF-8 data manually before passing it to other methods.
 #[derive(Default, PartialEq, Clone, RefCast)]
 #[repr(transparent)]
 pub struct Value {
@@ -201,6 +305,31 @@ impl Value {
         self.value.is_u64()
     }
 
+    /// Returns the [ValueType] of this [Value].
+    ///
+    /// Non-negative integers in `0..=i64::MAX` return [`ValueType::Int64`]; unsigned integers
+    /// greater than `i64::MAX` return [`ValueType::Uint64`].
+    #[must_use]
+    #[crubit_annotate::must_bind]
+    pub fn value_type(&self) -> ValueType {
+        match &self.value {
+            serde_json::Value::Null => ValueType::Null,
+            serde_json::Value::Bool(_) => ValueType::Bool,
+            serde_json::Value::Number(n) => {
+                if n.is_i64() {
+                    ValueType::Int64
+                } else if n.is_u64() {
+                    ValueType::Uint64
+                } else {
+                    ValueType::Double
+                }
+            }
+            serde_json::Value::String(_) => ValueType::String,
+            serde_json::Value::Array(_) => ValueType::Array,
+            serde_json::Value::Object(_) => ValueType::Object,
+        }
+    }
+
     /// Reorders entries in all nested objects within this [Value] alphabetically.
     ///
     /// This destroys the original source order or insertion order.
@@ -224,6 +353,18 @@ impl Value {
     /// Returns a new [Value] that is an empty object.
     pub fn object() -> Self {
         Value { value: serde_json::Value::Object(serde_json::Map::new()) }
+    }
+
+    /// Creates a string [Value] from UTF-8 bytes.
+    ///
+    /// Returns an invalid-argument error with Rust's `Utf8Error` diagnostic if `data` is not
+    /// valid UTF-8.
+    #[crubit_annotate::must_bind]
+    pub fn from_utf8(data: &[u8]) -> StatusOr<Value> {
+        match std::str::from_utf8(data) {
+            Ok(s) => Ok(Value { value: serde_json::Value::from(s) }),
+            Err(err) => Err(invalid_argument_error(err.to_string())),
+        }
     }
 
     /// Returns true if this [Value] is empty.

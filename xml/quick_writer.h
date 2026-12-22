@@ -1,14 +1,14 @@
-#ifndef SECURITY_XML_QUICK_WRITER_H_
-#define SECURITY_XML_QUICK_WRITER_H_
+#ifndef SAFE_BINDINGS_XML_QUICK_WRITER_H_
+#define SAFE_BINDINGS_XML_QUICK_WRITER_H_
 
 #include <cstddef>
 #include <string>
 
-#include "quick_reader.h"
-#include "crubit/rust.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "quick_reader.h"
+#include "crubit/rust.h"
 
 namespace security::xml {
 
@@ -64,4 +64,4 @@ class QuickWriter {
 
 }  // namespace security::xml
 
-#endif  // SECURITY_XML_QUICK_WRITER_H_
+#endif  // SAFE_BINDINGS_XML_QUICK_WRITER_H_

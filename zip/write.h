@@ -28,9 +28,9 @@ class ZipWriterFileOptions {
 
   // The level is validated against the compression method (kDeflated if none
   // was set) when the entry is started: kDeflated and kBzip2 accept 1 to 9,
-  // kXz 0 to 9, kZstd -7 to 22, and kStored no level at all. Anything else
-  // makes `StartFile`/`AddDirectory` fail with kInvalidArgument. Leaving the
-  // level unset selects the method's default.
+  // kXz 0 to 9, and kStored no level at all. Anything else makes
+  // `StartFile`/`AddDirectory` fail with kInvalidArgument. Leaving the level
+  // unset selects the method's default.
   void SetCompressionLevel(int64_t level) {
     options_ = options_.compression_level(level);
   }

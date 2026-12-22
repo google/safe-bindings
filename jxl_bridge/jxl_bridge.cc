@@ -30,14 +30,16 @@ JxlDecoder& JxlDecoder::operator=(JxlDecoder&&) = default;
 
 absl::StatusOr<FeedResult> JxlDecoder::DecodeHeader(
     absl::Span<const uint8_t>& data) {
-  ABSL_ASSIGN_OR_RETURN(auto result, decoder_.decode_header(data));
+  absl::StatusOr<ProcessResult> process = decoder_.decode_header(data);
+  ABSL_ASSIGN_OR_RETURN(auto result, std::move(process));
   data.remove_prefix(result.consumed);
   return result.status;
 }
 
 absl::StatusOr<FeedResult> JxlDecoder::DecodeFrameHeader(
     absl::Span<const uint8_t>& data) {
-  ABSL_ASSIGN_OR_RETURN(auto result, decoder_.decode_frame_header(data));
+  absl::StatusOr<ProcessResult> process = decoder_.decode_frame_header(data);
+  ABSL_ASSIGN_OR_RETURN(auto result, std::move(process));
   data.remove_prefix(result.consumed);
   return result.status;
 }
@@ -47,7 +49,8 @@ absl::StatusOr<BasicInfo> JxlDecoder::GetBasicInfo() const {
 }
 
 absl::StatusOr<std::vector<uint8_t>> JxlDecoder::GetIccProfile() {
-  return decoder_.icc_profile();
+  absl::StatusOr<std::vector<uint8_t>> icc = decoder_.icc_profile();
+  return icc;
 }
 
 absl::StatusOr<FrameHeader> JxlDecoder::GetFrameHeader() const {
@@ -56,23 +59,29 @@ absl::StatusOr<FrameHeader> JxlDecoder::GetFrameHeader() const {
 
 absl::Status JxlDecoder::SetPixelLayout(ChannelLayout channel_layout,
                                         DataType data_type) {
-  return decoder_.set_pixel_layout(channel_layout, data_type);
+  absl::Status status = decoder_.set_pixel_layout(channel_layout, data_type);
+  return status;
 }
 
 absl::Status JxlDecoder::SetPixelLayout(ChannelLayout channel_layout,
                                         const SampleFormat& sample_format) {
-  return decoder_.set_pixel_layout_with_format(channel_layout, sample_format);
+  absl::Status status =
+      decoder_.set_pixel_layout_with_format(channel_layout, sample_format);
+  return status;
 }
 
 absl::Status JxlDecoder::SetPixelLayoutWithExtraChannels(
     ChannelLayout channel_layout, const SampleFormat& sample_format) {
-  return decoder_.set_pixel_layout_with_extra_channels(channel_layout,
-                                                       sample_format);
+  absl::Status status = decoder_.set_pixel_layout_with_extra_channels(
+      channel_layout, sample_format);
+  return status;
 }
 
 absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
     absl::Span<const uint8_t>& data, ChannelLayout channel_layout,
     DataType data_type, absl::Span<uint8_t> output) {
+  // A poisoned decoder reports that ahead of the pixel-layout checks below.
+  ABSL_RETURN_IF_ERROR(decoder_.check_not_poisoned());
   if (!decoder_.has_pixel_layout()) {
     ABSL_RETURN_IF_ERROR(SetPixelLayout(channel_layout, data_type));
   } else if (decoder_.output_channel_layout() != channel_layout ||
@@ -86,11 +95,13 @@ absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
 
 absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
     absl::Span<const uint8_t>& data, absl::Span<uint8_t> output) {
+  ABSL_RETURN_IF_ERROR(decoder_.check_not_poisoned());
   if (!decoder_.has_pixel_layout()) {
     return absl::FailedPreconditionError(
         "SetPixelLayout must be called before DecodeFrame");
   }
-  ABSL_ASSIGN_OR_RETURN(auto result, decoder_.decode_frame(data, output));
+  absl::StatusOr<ProcessResult> process = decoder_.decode_frame(data, output);
+  ABSL_ASSIGN_OR_RETURN(auto result, std::move(process));
   data.remove_prefix(result.consumed);
   return result.status;
 }
@@ -98,12 +109,14 @@ absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
 absl::StatusOr<FeedResult> JxlDecoder::DecodeFrame(
     absl::Span<const uint8_t>& data, absl::Span<uint8_t> output,
     absl::Span<uint8_t> extra_channels) {
+  ABSL_RETURN_IF_ERROR(decoder_.check_not_poisoned());
   if (!decoder_.has_pixel_layout()) {
     return absl::FailedPreconditionError(
         "SetPixelLayoutWithExtraChannels must be called before DecodeFrame");
   }
-  ABSL_ASSIGN_OR_RETURN(auto result, decoder_.decode_frame_with_extra_channels(
-                                    data, output, extra_channels));
+  absl::StatusOr<ProcessResult> process =
+      decoder_.decode_frame_with_extra_channels(data, output, extra_channels);
+  ABSL_ASSIGN_OR_RETURN(auto result, std::move(process));
   data.remove_prefix(result.consumed);
   return result.status;
 }
@@ -184,31 +197,38 @@ absl::StatusOr<DecodedImage> DecodeJxl(
   }
   num_samples *= info.height;
 
-  const size_t pixel_bytes =
-      NumChannels(channel_layout) * BytesPerSample(data_type);
-  if (pixel_bytes > SIZE_MAX / num_samples) {
+  const size_t num_channels = NumChannels(channel_layout);
+  if (num_channels > SIZE_MAX / num_samples) {
     return absl::InvalidArgumentError(
-        "Image buffer size overflows: dimensions * channels");
+        "Image sample count overflows: dimensions * channels");
   }
-  num_samples *= pixel_bytes;
+  num_samples *= num_channels;
 
   // sample_limit 0 is treated as no limit.
   if (sample_limit > 0 && num_samples > sample_limit) {
-    return absl::OutOfRangeError("Image buffer size exceeds sample limit");
+    return absl::OutOfRangeError("Image sample count exceeds sample limit");
   }
 
-  std::vector<uint8_t> pixels(num_samples);
+  const size_t bytes_per_sample = BytesPerSample(data_type);
+  if (bytes_per_sample > SIZE_MAX / num_samples) {
+    return absl::InvalidArgumentError(
+        "Image buffer size overflows: samples * bytes_per_sample");
+  }
+  const size_t buffer_bytes = num_samples * bytes_per_sample;
+
+  std::vector<uint8_t> pixels(buffer_bytes);
 
   ABSL_ASSIGN_OR_RETURN(const FeedResult result,
-                   decoder.DecodeFrame(remaining, channel_layout, data_type,
-                                       absl::MakeSpan(pixels)));
+                        decoder.DecodeFrame(remaining, channel_layout,
+                                            data_type, absl::MakeSpan(pixels)));
   if (result != FeedResult::Done) {
     return absl::InvalidArgumentError("Failed to decode JXL frame");
   }
 
   // Read the profile only after DecodeFrame: setting the pixel layout can
   // change the decoder's output color profile.
-  ABSL_ASSIGN_OR_RETURN(std::vector<uint8_t> icc_profile, decoder.GetIccProfile());
+  ABSL_ASSIGN_OR_RETURN(std::vector<uint8_t> icc_profile,
+                        decoder.GetIccProfile());
 
   DecodedImage image;
   image.pixels = std::move(pixels);

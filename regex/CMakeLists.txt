@@ -35,6 +35,8 @@ set(ABSL_FIND_GOOGLETEST OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
@@ -83,7 +85,7 @@ FetchContent_MakeAvailable(google_benchmark)
 add_library(regex regex.cc regex.h regex_internal.h)
 target_link_libraries(regex PUBLIC
   regex_cpp_bindings
-  absl::check
+  absl::absl_check
   absl::core_headers
   absl::status
   absl::statusor
@@ -106,7 +108,7 @@ target_link_libraries(regex_benchmark PRIVATE
   regex
   re2::re2
   benchmark::benchmark
-  absl::check
+  absl::absl_check
   absl::random_random
   absl::statusor
   absl::strings
@@ -129,7 +131,7 @@ target_link_libraries(regex_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(regex_test)
+gtest_discover_tests(regex_test TEST_PREFIX "regex_test.")
 
 add_executable(regex_flag_test regex_flag_test.cc regex_flag.h)
 target_link_libraries(regex_flag_test PRIVATE
@@ -141,7 +143,7 @@ target_link_libraries(regex_flag_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(regex_flag_test)
+gtest_discover_tests(regex_flag_test TEST_PREFIX "regex_flag_test.")
 
 add_executable(re2_differences_test re2_differences_test.cc)
 target_link_libraries(re2_differences_test PRIVATE
@@ -154,7 +156,7 @@ target_link_libraries(re2_differences_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(re2_differences_test)
+gtest_discover_tests(re2_differences_test TEST_PREFIX "re2_differences_test.")
 
 add_executable(regex_wrapper_binding_test rust/regex_wrapper_binding_test.cc)
 target_link_libraries(regex_wrapper_binding_test PRIVATE
@@ -164,7 +166,7 @@ target_link_libraries(regex_wrapper_binding_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(regex_wrapper_binding_test)
+gtest_discover_tests(regex_wrapper_binding_test TEST_PREFIX "regex_wrapper_binding_test.")
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 add_test(

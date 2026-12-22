@@ -14,10 +14,11 @@ C++ wrappers (using Crubit) for Rust libraries.
 | lzma         | [lzma-rust2](https://crates.io/crates/lzma-rust2) | Compiles |
 | pixel_bridge | [image](https://crates.io/crates/image)           | Compiles |
 | regex        | [regex](https://crates.io/crates/regex)           | Compiles |
-| roaring      | [roaring](https://crates.io/crates/roaring)       | Compiles |
+| roaring_bridge | [roaring](https://crates.io/crates/roaring)     | Compiles |
 | saphyr       | [saphyr](https://crates.io/crates/saphyr)         | Compiles |
 | serde_json   | [serde_json](https://crates.io/crates/serde_json) | Compiles |
 | stemming     | [snowball](https://github.com/snowballstem/snowball) | Compiles |
+| text_decoder | [encoding_rs](https://crates.io/crates/encoding_rs) | Compiles |
 | xml          | [quick-xml](https://crates.io/crates/quick-xml), [xmltree-ns](https://crates.io/crates/xmltree-ns) | Compiles |
 | zip          | [zip](https://crates.io/crates/zip)               | Compiles |
 <!-- keep-sorted end -->

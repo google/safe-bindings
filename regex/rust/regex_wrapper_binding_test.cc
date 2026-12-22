@@ -83,6 +83,26 @@ TEST(RegexTest, FindReturnsUsableMatch) {
   ASSERT_THAT(AsStringView(m->as_str()), Eq("abcbc"));
 }
 
+TEST(RegexTest, FindAtStart) {
+  Regex r = Regex::new_(AsSlice(R"(a(bc)+)")).value();
+  std::optional<Match> m = r.find_at_start(AsSlice("abcbc world"));
+  ASSERT_TRUE(m.has_value());
+  EXPECT_THAT(m->start(), Eq(0));
+  EXPECT_THAT(m->end(), Eq(5));
+  EXPECT_THAT(AsStringView(m->as_str()), Eq("abcbc"));
+  EXPECT_FALSE(r.find_at_start(AsSlice("hello abcbc")).has_value());
+}
+
+TEST(RegexTest, CapturesAtStart) {
+  Regex r = Regex::new_(AsSlice(R"((\w+):(\d+))")).value();
+  std::optional<Captures> c = r.captures_at_start(AsSlice("foo:42 bar:99"));
+  ASSERT_TRUE(c.has_value());
+  EXPECT_THAT(AsStringView(c->get_match()->as_str()), Eq("foo:42"));
+  EXPECT_THAT(AsStringView(c->get(1)->as_str()), Eq("foo"));
+  EXPECT_THAT(AsStringView(c->get(2)->as_str()), Eq("42"));
+  EXPECT_FALSE(r.captures_at_start(AsSlice(" foo:42")).has_value());
+}
+
 TEST(RegexTest, FindIter) {
   absl::string_view regex_str = R"(\b\w{3}\b)";  // Find 3-letter words.
   Regex r = Regex::new_(AsSlice(regex_str)).value();

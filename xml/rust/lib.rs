@@ -1,3 +1,4 @@
+mod entity_declarations;
 mod nesting_depth;
 mod xml_util;
 

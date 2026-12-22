@@ -5,7 +5,6 @@
 //! and so is shared by all of them.
 
 use crate::write::CompressionMethod;
-use crate::VecU8;
 use zip::read::ZipFileEntry;
 
 /// What a zip archive's central directory records about one entry.
@@ -104,8 +103,8 @@ impl ZipEntryMetadata {
 
     /// Returns the name of the entry.
     #[must_use]
-    pub fn get_file_name(&self) -> VecU8 {
-        VecU8::copy_from_slice(&self.name)
+    pub fn get_file_name(&self) -> Vec<u8> {
+        self.name.clone()
     }
 
     /// Returns whether the entry is a file, that is, neither a directory nor a
@@ -136,8 +135,8 @@ impl ZipEntryMetadata {
 
     /// Returns the comment on the entry.
     #[must_use]
-    pub fn get_comment(&self) -> VecU8 {
-        VecU8::copy_from_slice(&self.comment)
+    pub fn get_comment(&self) -> Vec<u8> {
+        self.comment.clone()
     }
 
     /// Returns the uncompressed size of the entry.

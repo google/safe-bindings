@@ -5,12 +5,13 @@
 #include <cstdint>
 #include <optional>
 
-#include "crubit/rust.h"
 #include "absl/base/attributes.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
+#include "support/rs_std/vec.h"
+#include "crubit/rust.h"
 
 namespace security::deflate {
 
@@ -120,7 +121,7 @@ class GzHeader final {
 
 class VecU8Wrapper {
  public:
-  explicit VecU8Wrapper(rust::vec_u8::VecU8 vec_u8);
+  explicit VecU8Wrapper(rs::Vec<uint8_t> vec_u8);
   // Returns a non-owning view of the decompressed/compressed bytes.
   //
   // WARNING: The returned string_view is NOT null-terminated and may contain
@@ -158,7 +159,7 @@ class VecU8Wrapper {
   absl::Cord as_cord() &&;
 
  private:
-  rust::vec_u8::VecU8 vec_u8_;
+  rs::Vec<uint8_t> vec_u8_;
 };
 
 }  // namespace security::deflate

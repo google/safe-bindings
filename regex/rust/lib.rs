@@ -9,7 +9,7 @@ pub mod regex_rewrite;
 
 macro_rules! error { ($($arg:tt)*) => { eprintln!($($arg)*); }; }
 use num_traits::Num;
-use regex_automata::{meta, util::syntax, MatchKind};
+use regex_automata::{meta, util::syntax, Anchored, Input, MatchKind};
 use std::option::Option;
 use std::sync::Arc;
 
@@ -100,6 +100,10 @@ where
     T: Num,
     <T as Num>::FromStrRadixErr: std::fmt::Display,
 {
+    if radix != 0 && !(2..=36).contains(&radix) {
+        return Err(format!("Invalid radix {radix}: must be 0 or in 2..=36").into());
+    }
+
     if slice.is_empty() {
         return Err("Empty match is not a valid integer".to_string().into());
     }
@@ -158,6 +162,16 @@ where
     } else if radix == 16 && (string.starts_with("0x") || string.starts_with("0X")) {
         string = &string[2..];
         prefix_skipped = true;
+    }
+
+    if string.starts_with(['+', '-']) {
+        return Err(format!(
+            "Error parsing {} as a {} in base {}: unexpected sign",
+            original_string_with_sign,
+            std::any::type_name::<T>(),
+            radix
+        )
+        .into());
     }
 
     if string.is_empty() {
@@ -503,6 +517,19 @@ impl Regex {
         )
     }
 
+    pub fn find_at_start<'h>(&self, haystack: &'h [u8]) -> Option<Match<'h>> {
+        self.inner.as_ref().map_or_else(
+            || {
+                error!("Use of moved-from Regex");
+                None
+            },
+            |i| {
+                let input = Input::new(haystack).anchored(Anchored::Yes);
+                i.find(input).map(|m| Match::new(haystack, m.start(), m.end()))
+            },
+        )
+    }
+
     pub fn find_iter<'r, 'h>(&'r self, haystack: &'h [u8]) -> Matches<'r, 'h> {
         self.inner.as_ref().map_or_else(
             || {
@@ -522,6 +549,25 @@ impl Regex {
             |i| {
                 let mut caps = i.create_captures();
                 i.captures(haystack, &mut caps);
+                if caps.is_match() {
+                    Some(Captures::new(haystack, caps))
+                } else {
+                    None
+                }
+            },
+        )
+    }
+
+    pub fn captures_at_start<'h>(&self, haystack: &'h [u8]) -> Option<Captures<'h>> {
+        self.inner.as_ref().map_or_else(
+            || {
+                error!("Use of moved-from Regex");
+                None
+            },
+            |i| {
+                let mut caps = i.create_captures();
+                let input = Input::new(haystack).anchored(Anchored::Yes);
+                i.captures(input, &mut caps);
                 if caps.is_match() {
                     Some(Captures::new(haystack, caps))
                 } else {
@@ -1146,6 +1192,42 @@ mod tests {
         check_bad_integer!(u64, 10, "-1", "invalid digit");
     }
 
+    #[gtest]
+    fn test_invalid_radix() {
+        for radix in [i32::MIN, -1, 1, 37, i32::MAX] {
+            check_bad_integer!(i32, radix, "123", "Invalid radix");
+            check_bad_integer!(u32, radix, "123", "Invalid radix");
+        }
+        // Boundary valid radices still work.
+        check_parse_integer!(i32, 2, "1010", 10);
+        check_parse_integer!(i32, 36, "z", 35);
+
+        // Verify Match::parse_as_i32 returns Err instead of panicking across FFI.
+        let re = Regex::new(b"(.*)").unwrap();
+        expect_that!(re.find(b"123").unwrap().parse_as_i32(-1), err(anything()));
+    }
+
+    #[gtest]
+    fn test_sign_after_prefix() {
+        // Auto-detected radix (radix=0): reject signs after 0x/0X/0 prefixes.
+        for input in [
+            "0x-1", "0X-1", "+0x-1", "-0x-1", "0x+1", "+0x+1", "0-1", "+0-1", "-0-1", "0+1", "+0+1",
+        ] {
+            check_bad_integer!(i32, 0, input, "unexpected sign");
+        }
+        // Explicit hex radix (radix=16): reject signs after 0x/0X prefix.
+        for input in ["0x-1", "0X-1", "+0x-1", "-0x-1", "0x+1", "+0x+1"] {
+            check_bad_integer!(i32, 16, input, "unexpected sign");
+        }
+        // Valid signed prefixed integers still parse cleanly.
+        check_parse_integer!(i32, 0, "-0x1", -1);
+        check_parse_integer!(i32, 0, "+0x1", 1);
+        check_parse_integer!(i32, 0, "-07", -7);
+        check_parse_integer!(i32, 0, "+07", 7);
+        check_parse_integer!(i32, 16, "-0x1", -1);
+        check_parse_integer!(i32, 16, "+0x1", 1);
+    }
+
     macro_rules! check_parse_float {
         ($type:ident, $in:expr, $out: expr) => {
             expect_that!(parse_float::<$type>($in.as_bytes()), ok(eq(&$out)));
@@ -1226,5 +1308,48 @@ mod tests {
         expect_that!(m.as_bytes(), eq(b"hello 123"));
         expect_that!(m.start(), eq(0));
         expect_that!(m.end(), eq(9));
+    }
+
+    #[gtest]
+    fn test_find_at_start() {
+        let r = Regex::new(b"\\d+").unwrap();
+        let m = r.find_at_start(b"123abc").unwrap();
+        expect_that!(m.as_bytes(), eq(b"123"));
+        expect_that!(m.start(), eq(0));
+        expect_that!(m.end(), eq(3));
+        expect_that!(r.find_at_start(b"abc123"), none());
+
+        // Leftmost-first alternation at start.
+        let alt = Regex::new(b"a|ab").unwrap();
+        let m = alt.find_at_start(b"ab").unwrap();
+        expect_that!(m.as_bytes(), eq(b"a"));
+
+        // Multiline ^ still requires matching at byte 0.
+        let ml = Regex::new(b"(?m)^foo").unwrap();
+        expect_that!(ml.find_at_start(b"\nfoo"), none());
+        expect_that!(ml.find_at_start(b"foo\n").map(|m| m.as_bytes()), some(eq(b"foo")));
+
+        // Empty match at start.
+        let empty = Regex::new(b"a*").unwrap();
+        let m = empty.find_at_start(b"bbb").unwrap();
+        expect_that!(m.start(), eq(0));
+        expect_that!(m.end(), eq(0));
+
+        // Moved-from (default) Regex returns None.
+        let moved = Regex::default();
+        expect_that!(moved.find_at_start(b"123"), none());
+    }
+
+    #[gtest]
+    fn test_captures_at_start() {
+        let r = Regex::new(b"(\\w+):(\\d+)").unwrap();
+        let caps = r.captures_at_start(b"foo:42 bar:99").unwrap();
+        expect_that!(caps.get_match().map(|m| m.as_bytes()), some(eq(b"foo:42")));
+        expect_that!(caps.get(1).map(|m| m.as_bytes()), some(eq(b"foo")));
+        expect_that!(caps.get(2).map(|m| m.as_bytes()), some(eq(b"42")));
+        expect_that!(r.captures_at_start(b" foo:42"), none());
+
+        let moved = Regex::default();
+        expect_that!(moved.captures_at_start(b"foo:42"), none());
     }
 }

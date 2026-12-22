@@ -74,8 +74,7 @@ absl::Status AddDirectoryImpl(
 
 template <typename RustWriter>
 absl::Status WriteDataImpl(RustWriter& writer, absl::string_view data) {
-  return FromRustResultUnit(
-      writer.write_data(rust::VecU8::copy_from_slice(ToByteSpan(data))));
+  return FromRustResultUnit(writer.write_data(ToByteSpan(data)));
 }
 
 template <typename RustWriter>
@@ -126,7 +125,7 @@ absl::StatusOr<BufferedZipWriter> BufferedZipWriter::NewFromData(
   ABSL_ASSIGN_OR_RETURN(
       rust::BufferedZipWriter writer,
       FromRustBufferedZipWriter(rust::BufferedZipWriter::new_from_data(
-          rust::VecU8::copy_from_slice(ToByteSpan(data)), append)));
+          ToByteSpan(data), append)));
   return BufferedZipWriter(std::move(writer));
 }
 

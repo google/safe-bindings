@@ -170,7 +170,6 @@
 
 #include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "regex_internal.h"
@@ -356,6 +355,8 @@ struct Options {
   bool re2_compatibility = false;
 };
 
+class Arg;
+
 // Represents a compiled regular expression.
 class Regex {
  public:
@@ -527,6 +528,8 @@ class Regex {
   std::string Replacen(absl::string_view text, size_t limit,
                        absl::string_view rewrite) const;
 
+  friend bool ConsumeN(absl::string_view* input, const Regex& regex,
+                       const Arg* const args[], int n);
   friend bool Replace(std::string* str, const Regex& regex,
                       absl::string_view rewrite);
   friend int GlobalReplace(std::string* str, const Regex& regex,
@@ -534,6 +537,11 @@ class Regex {
 
  private:
   explicit Regex(regex_cpp_bindings::Regex inner);
+
+  std::optional<Match> FindAtStart(
+      absl::string_view text ABSL_ATTRIBUTE_LIFETIME_BOUND) const;
+  std::optional<Captures> FindCapturesAtStart(
+      absl::string_view text ABSL_ATTRIBUTE_LIFETIME_BOUND) const;
 
   regex_cpp_bindings::Regex regex_;
 };
@@ -636,6 +644,7 @@ class Arg {
 
   // Template constructor for raw pointers of supported types.
   template <typename T>
+    requires internal::is_supported_capture_v<T>
   explicit Arg(T* ptr) : ptr_(ptr), parser_(InternalParse<T, 10>) {}
 
   // Parses the match `m` and stores the result in the pointed-to object.
@@ -662,34 +671,34 @@ class Arg {
         return true;
       }
       return false;
-    }
+    } else {
+      T* dest = static_cast<T*>(ptr);
 
-    T* dest = static_cast<T*>(ptr);
+      if (!match.has_value()) {
+        // RE2 treats non-matched string captures in a special way: "an optional
+        // sub-pattern that does not exist in the matched string is assigned the
+        // null string" (http://google3/third_party/re2/re2.h;l=454;rcl=899034878)
+        if constexpr (std::is_same_v<T, std::string>) {
+          dest->clear();
+          return true;
+        } else if constexpr (std::is_same_v<T, absl::string_view>) {
+          *dest = absl::string_view();
+          return true;
+        } else {
+          return false;
+        }
+      }
 
-    if (!match.has_value()) {
-      // RE2 treats non-matched string captures in a special way: "an optional
-      // sub-pattern that does not exist in the matched string is assigned the
-      // null string" (http://google3/third_party/re2/re2.h;l=454;rcl=899034878)
       if constexpr (std::is_same_v<T, std::string>) {
-        dest->clear();
+        dest->assign(match->AsStr());
         return true;
       } else if constexpr (std::is_same_v<T, absl::string_view>) {
-        *dest = absl::string_view();
+        *dest = match->AsStr();
         return true;
       } else {
-        return false;
+        // For numeric types, we use the internal::ParseNumeric template.
+        return internal::ParseNumeric<Radix, T>(*match, dest);
       }
-    }
-
-    if constexpr (std::is_same_v<T, std::string>) {
-      dest->assign(match->AsStr());
-      return true;
-    } else if constexpr (std::is_same_v<T, absl::string_view>) {
-      *dest = match->AsStr();
-      return true;
-    } else {
-      // For numeric types, we use the internal::ParseNumeric template.
-      return internal::ParseNumeric<Radix, T>(*match, dest);
     }
   }
 
@@ -698,15 +707,19 @@ class Arg {
 
   // Friends for the Hex/Octal/CRadix helpers to access InternalParse.
   template <typename T>
+    requires internal::is_supported_radix_target_v<T>
   friend Arg Hex(T* ptr);
   template <typename T>
+    requires internal::is_supported_radix_target_v<T>
   friend Arg Octal(T* ptr);
   template <typename T>
+    requires internal::is_supported_radix_target_v<T>
   friend Arg CRadix(T* ptr);
 };
 
 // Helper function to create an Arg for a pointer to T.
 template <typename T>
+  requires internal::is_supported_capture_v<T>
 Arg MakeArg(T* ptr) {
   return Arg(ptr);
 }
@@ -719,32 +732,23 @@ inline Arg MakeArg(std::nullptr_t) { return Arg(nullptr); }
 
 // Interprets a numeric capture as a hexadecimal number.
 template <typename T>
+  requires internal::is_supported_radix_target_v<T>
 Arg Hex(T* ptr) {
-  if constexpr (std::is_integral_v<T>) {
-    return Arg(ptr, Arg::InternalParse<T, 16>);
-  } else {
-    return Arg(nullptr);
-  }
+  return Arg(ptr, Arg::InternalParse<T, 16>);
 }
 
 // Interprets a numeric capture as a C-style number (0x for hex, 0 for octal).
 template <typename T>
+  requires internal::is_supported_radix_target_v<T>
 Arg CRadix(T* ptr) {
-  if constexpr (std::is_integral_v<T>) {
-    return Arg(ptr, Arg::InternalParse<T, 0>);
-  } else {
-    return Arg(nullptr);
-  }
+  return Arg(ptr, Arg::InternalParse<T, 0>);
 }
 
 // Interprets a numeric capture as an octal number.
 template <typename T>
+  requires internal::is_supported_radix_target_v<T>
 Arg Octal(T* ptr) {
-  if constexpr (std::is_integral_v<T>) {
-    return Arg(ptr, Arg::InternalParse<T, 8>);
-  } else {
-    return Arg(nullptr);
-  }
+  return Arg(ptr, Arg::InternalParse<T, 8>);
 }
 
 // Matches `r` against `text` and stores captures in the given Args.
@@ -807,32 +811,43 @@ bool PartialMatch(absl::string_view text, const Regex& r, Args&&... args) {
 // Returns true on a successful full match, false otherwise.
 //
 // This is a convenience function that only works with patterns passed as
-// strings. If you want full match on a pre-compiled regex, use PartialMatch on
-// a Regex with anchors (e.g., "\A(?:...)\z").
+// strings. If you want full match on a pre-compiled regex, compile it with
+// `Options{.add_begin_and_end_anchors = true}` (prefer this over manually
+// concatenating `\A(?:...)\z`, which is unsafe for untrusted patterns) and use
+// PartialMatch.
 //
-// The reason we don't allow passing a pre-compiled regex is that the underlying
-// Rust crate only supports partial search. Adding anchors under the hood would
-// require an expensive recompilation step, which defeats the point of passing a
-// pre-compiled regex in the first place.
+// We don't allow passing a pre-compiled regex because while `regex_automata`
+// supports start-anchored search (as used by Consume), full-match semantics
+// (end anchoring with alternation such as `a|abc`) still require compile-time
+// anchors. Adding them under the hood would require an expensive recompilation
+// step, which defeats the point of passing a pre-compiled regex in the first
+// place.
 template <typename... Args>
 bool FullMatch(absl::string_view text, absl::string_view pattern,
                Args&&... args) {
-  // Use \A and \z to anchor to beginning and end of string even in multiline
-  // mode, with an non-capturing group to make sure the anchors work properly
-  // with alternation (e.g. turning 'abc|xyz' into '\Aabc|xyz\z' is wrong).
-  std::string anchored = absl::StrCat("\\A(?:", pattern, ")\\z");
-  return PartialMatch(text, anchored, std::forward<Args>(args)...);
+  absl::StatusOr<Regex> r =
+      Regex::Compile(pattern, {.add_begin_and_end_anchors = true});
+  if (!r.ok()) {
+    return false;
+  }
+  return PartialMatch(text, *r, std::forward<Args>(args)...);
 }
 
 // Matches the pattern to a prefix of the input string and advances the input
 // string view past the match using the array interface.
 inline bool ConsumeN(absl::string_view* input, const Regex& regex,
                      const Arg* const args[], int n) {
-  std::optional<Captures> captures = regex.FindCaptures(*input);
+  if (n < 0) return false;
+  if (n == 0) {
+    std::optional<Match> m = regex.FindAtStart(*input);
+    if (!m) return false;
+    input->remove_prefix(m->End());
+    return true;
+  }
+  std::optional<Captures> captures = regex.FindCapturesAtStart(*input);
   if (!captures) return false;
   std::optional<Match> m = captures->GetMatch();
-  // For Consume, we require the match to be at the beginning of the string.
-  if (m && m->Start() == 0) {
+  if (m) {
     if (static_cast<size_t>(n) > captures->Len() - 1) return false;
     for (int i = 0; i < n; ++i) {
       if (!args[i]->Parse(captures->Get(i + 1))) return false;
@@ -867,13 +882,7 @@ inline bool FindAndConsumeN(absl::string_view* input, const Regex& regex,
 template <typename... Args>
 bool Consume(absl::string_view* input, absl::string_view pattern,
              Args&&... args) {
-  // Use \A to anchor the match at the beginning of the string. This is an
-  // optimization that allows the engine to fail immediately if the first
-  // character doesn't match, instead of scanning the rest of the string.
-  // Note that if multiple alternations could match at the beginning, the
-  // first matching alternation will be picked (leftmost-first matching).
-  std::string anchored = absl::StrCat("\\A(?:", pattern, ")");
-  absl::StatusOr<Regex> r = Regex::Compile(anchored);
+  absl::StatusOr<Regex> r = Regex::Compile(pattern);
   if (!r.ok()) return false;
   return Consume(input, *r, std::forward<Args>(args)...);
 }
@@ -881,10 +890,10 @@ bool Consume(absl::string_view* input, absl::string_view pattern,
 // Like Consume, but takes a pre-compiled Regex.
 template <typename... Args>
 bool Consume(absl::string_view* input, const Regex& r, Args&&... args) {
-  Arg temp_args[] = {MakeArg(std::forward<Args>(args))...};
   if constexpr (sizeof...(args) == 0) {
     return ConsumeN(input, r, nullptr, 0);
   } else {
+    Arg temp_args[] = {MakeArg(std::forward<Args>(args))...};
     return []<size_t... Is>(absl::string_view* input, const Regex& r,
                             Arg* args_array, std::index_sequence<Is...>) {
       const Arg* const ptrs[] = {&args_array[Is]...};
@@ -947,68 +956,45 @@ namespace internal {
 // Implementation of ParseNumeric. It must be after Match is fully defined.
 template <int Radix, typename T>
 bool ParseNumeric(const Match& match, T* dest) {
-  if constexpr (std::is_same_v<T, int8_t>) {
-    auto res = match.Inner().parse_as_i8(Radix);
+  auto assign = [dest](auto res) -> bool {
     if (res.has_value()) {
-      *dest = std::move(res).value();
+      *dest = static_cast<T>(std::move(res).value());
       return true;
     }
-  } else if constexpr (std::is_same_v<T, uint8_t>) {
-    auto res = match.Inner().parse_as_u8(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
+    return false;
+  };
+
+  if constexpr (is_standard_integer_v<T> && std::is_signed_v<T>) {
+    if constexpr (sizeof(T) == sizeof(int8_t)) {
+      return assign(match.Inner().parse_as_i8(Radix));
+    } else if constexpr (sizeof(T) == sizeof(int16_t)) {
+      return assign(match.Inner().parse_as_i16(Radix));
+    } else if constexpr (sizeof(T) == sizeof(int32_t)) {
+      return assign(match.Inner().parse_as_i32(Radix));
+    } else if constexpr (sizeof(T) == sizeof(int64_t)) {
+      return assign(match.Inner().parse_as_i64(Radix));
+    } else {
+      static_assert(kAlwaysFalse<T>, "Unsupported signed integer width");
     }
-  } else if constexpr (std::is_same_v<T, int16_t>) {
-    auto res = match.Inner().parse_as_i16(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, uint16_t>) {
-    auto res = match.Inner().parse_as_u16(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, int32_t>) {
-    auto res = match.Inner().parse_as_i32(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, uint32_t>) {
-    auto res = match.Inner().parse_as_u32(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, int64_t>) {
-    auto res = match.Inner().parse_as_i64(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
-  } else if constexpr (std::is_same_v<T, uint64_t>) {
-    auto res = match.Inner().parse_as_u64(Radix);
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
+  } else if constexpr (is_standard_integer_v<T> && std::is_unsigned_v<T>) {
+    if constexpr (sizeof(T) == sizeof(uint8_t)) {
+      return assign(match.Inner().parse_as_u8(Radix));
+    } else if constexpr (sizeof(T) == sizeof(uint16_t)) {
+      return assign(match.Inner().parse_as_u16(Radix));
+    } else if constexpr (sizeof(T) == sizeof(uint32_t)) {
+      return assign(match.Inner().parse_as_u32(Radix));
+    } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+      return assign(match.Inner().parse_as_u64(Radix));
+    } else {
+      static_assert(kAlwaysFalse<T>, "Unsupported unsigned integer width");
     }
   } else if constexpr (std::is_same_v<T, float>) {
-    auto res = match.Inner().parse_as_f32();
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
+    return assign(match.Inner().parse_as_f32());
   } else if constexpr (std::is_same_v<T, double>) {
-    auto res = match.Inner().parse_as_f64();
-    if (res.has_value()) {
-      *dest = std::move(res).value();
-      return true;
-    }
+    return assign(match.Inner().parse_as_f64());
+  } else {
+    static_assert(kAlwaysFalse<T>, "Unsupported capture argument type");
   }
-  return false;
 }
 
 }  // namespace internal

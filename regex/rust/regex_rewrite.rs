@@ -95,12 +95,14 @@ fn rewrite_ast_for_re2_compat(ast: &mut Ast, unicode: &mut bool) {
             //   - In RE2, like Perl, `\s` does not include the vertical tab '\v'.
             //   - In Rust regex, both `\s` and `[[:space:]]` include it.
             // So we need to expand it to the specific set of included characters.
+            // Escape space as `\x20` so it is not dropped as insignificant whitespace when
+            // re-parsed under `(?x)` / `ignore_whitespace`.
             if perl.kind == ClassPerlKind::Space {
                 if let Ok(new_ast) = ParserBuilder::new()
                     .octal(false)
                     .ignore_whitespace(false)
                     .build()
-                    .parse(if perl.negated { "[^\\t\\n\\f\\r ]" } else { "[\\t\\n\\f\\r ]" })
+                    .parse(if perl.negated { r"[^\t\n\f\r\x20]" } else { r"[\t\n\f\r\x20]" })
                 {
                     *ast = new_ast;
                 }
@@ -244,10 +246,11 @@ fn rewrite_class_set_item(item: &mut ClassSetItem, unicode: bool) {
                     .octal(false)
                     .ignore_whitespace(false)
                     .build()
-                    .parse(if perl.negated { "[^\\t\\n\\f\\r ]" } else { "[\\t\\n\\f\\r ]" })
+                    .parse(if perl.negated { r"[^\t\n\f\r\x20]" } else { r"[\t\n\f\r\x20]" })
                 {
                     // Note that this results in a nested bracketed class. For example, [a-z\s]
-                    // becomes [a-z[\t\n\f\r ]]. This is fine because the regex crate supports it.
+                    // becomes [a-z[\t\n\f\r\x20]]. This is fine because the regex crate supports
+                    // it.
                     *item = ClassSetItem::Bracketed(bracketed.clone());
                 }
             } else if let Some(ascii_kind) = map_perl_kind_to_ascii(&perl.kind) {
@@ -327,14 +330,14 @@ mod tests {
     #[gtest]
     fn test_rewrite_perl_digits() {
         expect_eq!(rewrite("\\d"), Vec::<u8>::from("[[:digit:]]"));
-        expect_eq!(rewrite("\\s"), Vec::<u8>::from("[\\t\\n\\f\\r ]"));
+        expect_eq!(rewrite("\\s"), Vec::<u8>::from("[\\t\\n\\f\\r\\x20]"));
         expect_eq!(rewrite("\\w"), Vec::<u8>::from("[[:word:]]"));
     }
 
     #[gtest]
     fn test_rewrite_perl_negated() {
         expect_eq!(rewrite("\\D"), Vec::<u8>::from("[[:^digit:]]"));
-        expect_eq!(rewrite("\\S"), Vec::<u8>::from("[^\\t\\n\\f\\r ]"));
+        expect_eq!(rewrite("\\S"), Vec::<u8>::from("[^\\t\\n\\f\\r\\x20]"));
         expect_eq!(rewrite("\\W"), Vec::<u8>::from("[[:^word:]]"));
     }
 
@@ -342,15 +345,15 @@ mod tests {
     fn test_rewrite_bracketed() {
         expect_eq!(rewrite("[a-z\\d]"), Vec::<u8>::from("[a-z[:digit:]]"));
         expect_eq!(rewrite("[^a-z\\d]"), Vec::<u8>::from("[^a-z[:digit:]]"));
-        expect_eq!(rewrite("[a-z\\s]"), Vec::<u8>::from("[a-z[\\t\\n\\f\\r ]]"));
-        expect_eq!(rewrite("[^a-z\\s]"), Vec::<u8>::from("[^a-z[\\t\\n\\f\\r ]]"));
+        expect_eq!(rewrite("[a-z\\s]"), Vec::<u8>::from("[a-z[\\t\\n\\f\\r\\x20]]"));
+        expect_eq!(rewrite("[^a-z\\s]"), Vec::<u8>::from("[^a-z[\\t\\n\\f\\r\\x20]]"));
     }
 
     #[gtest]
     fn test_rewrite_complex_nested() {
         expect_eq!(
             rewrite("^foo(?:bar[a-z\\s]+|baz(\\d))xyz$"),
-            Vec::<u8>::from("^foo(?:bar[a-z[\\t\\n\\f\\r ]]+|baz([[:digit:]]))xyz$")
+            Vec::<u8>::from("^foo(?:bar[a-z[\\t\\n\\f\\r\\x20]]+|baz([[:digit:]]))xyz$")
         );
     }
 
@@ -367,6 +370,25 @@ mod tests {
         let mut rewriter = rewriter.unwrap();
         rewriter.rewrite_for_re2_compat(true);
         expect_eq!(rewriter.finish().unwrap(), Vec::<u8>::from("[[:digit:]] [[:digit:]]"));
+    }
+
+    #[gtest]
+    fn test_rewrite_space_escapes_literal_space_in_verbose_mode() {
+        for (pattern, expected) in [
+            (r"\s", r"[\t\n\f\r\x20]"),
+            (r"\S", r"[^\t\n\f\r\x20]"),
+            (r"[\s]", r"[[\t\n\f\r\x20]]"),
+            (r"[\S]", r"[[^\t\n\f\r\x20]]"),
+        ] {
+            let mut rewriter = Rewriter::new(pattern.as_bytes(), true, false, 250).unwrap();
+            rewriter.rewrite_for_re2_compat(true);
+            expect_eq!(rewriter.finish().unwrap(), expected.as_bytes());
+        }
+
+        expect_eq!(rewrite(r"(?x)\s"), Vec::<u8>::from(r"(?x)[\t\n\f\r\x20]"));
+        expect_eq!(rewrite(r"(?x)\S"), Vec::<u8>::from(r"(?x)[^\t\n\f\r\x20]"));
+        expect_eq!(rewrite(r"(?x)[\s]"), Vec::<u8>::from(r"(?x)[[\t\n\f\r\x20]]"));
+        expect_eq!(rewrite(r"(?x)[\S]"), Vec::<u8>::from(r"(?x)[[^\t\n\f\r\x20]]"));
     }
 
     fn expect_anchored(pattern: &str, expected: &str, ignore_whitespace: bool) {

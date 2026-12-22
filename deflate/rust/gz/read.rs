@@ -6,7 +6,6 @@ use flate2::read::MultiGzDecoder as Flate2MultiGzDecoder;
 use flate2::GzHeader;
 use std::io::Read;
 
-use crate::vec_u8::VecU8;
 use crate::Compression;
 
 /// Reads `reader` to the end, pre-allocating `capacity_hint` bytes for the
@@ -16,15 +15,18 @@ use crate::Compression;
 /// can have up to ~2x more capacity than its length. Since callers typically
 /// hand the whole allocation off (e.g. to an `absl::Cord`), that slack would
 /// be retained for the lifetime of the result.
-fn read_to_end_impl<R: Read>(reader: &mut Option<R>, capacity_hint: usize) -> Result<VecU8, VecU8> {
+fn read_to_end_impl<R: Read>(
+    reader: &mut Option<R>,
+    capacity_hint: usize,
+) -> Result<Vec<u8>, Vec<u8>> {
     if let Some(reader) = reader {
         let mut vec: Vec<u8> = Vec::with_capacity(capacity_hint);
         match reader.read_to_end(&mut vec) {
-            Ok(_) => Ok(VecU8::from(vec)),
-            Err(e) => Err(VecU8::from(e.to_string())),
+            Ok(_) => Ok(vec),
+            Err(e) => Err(e.to_string().into_bytes()),
         }
     } else {
-        Err(VecU8::from("No reader available"))
+        Err(b"No reader available".to_vec())
     }
 }
 
@@ -35,10 +37,9 @@ pub enum BoundedReadErrorCode {
     OutOfRange,
 }
 
-#[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundedReadError {
-    pub message: VecU8,
+    pub message: Vec<u8>,
     pub code: BoundedReadErrorCode,
 }
 
@@ -46,7 +47,7 @@ fn read_to_end_bounded_impl<R: Read>(
     reader: &mut Option<R>,
     capacity_hint: usize,
     max_size: usize,
-) -> Result<VecU8, BoundedReadError> {
+) -> Result<Vec<u8>, BoundedReadError> {
     if let Some(reader) = reader {
         let mut vec: Vec<u8> = Vec::with_capacity(capacity_hint.min(max_size));
         let limit = (max_size as u64).saturating_add(1);
@@ -54,24 +55,25 @@ fn read_to_end_bounded_impl<R: Read>(
             Ok(_) => {
                 if vec.len() > max_size {
                     Err(BoundedReadError {
-                        message: VecU8::from(format!(
+                        message: format!(
                             "Decompressed data exceeds maximum allowed size of {} bytes",
                             max_size
-                        )),
+                        )
+                        .into_bytes(),
                         code: BoundedReadErrorCode::OutOfRange,
                     })
                 } else {
-                    Ok(VecU8::from(vec))
+                    Ok(vec)
                 }
             }
             Err(e) => Err(BoundedReadError {
-                message: VecU8::from(e.to_string()),
+                message: e.to_string().into_bytes(),
                 code: BoundedReadErrorCode::InvalidArgument,
             }),
         }
     } else {
         Err(BoundedReadError {
-            message: VecU8::from("No reader available"),
+            message: b"No reader available".to_vec(),
             code: BoundedReadErrorCode::InvalidArgument,
         })
     }
@@ -136,18 +138,18 @@ impl GzDecoder {
         header_impl(self.reader.as_ref().and_then(|r| r.header()))
     }
 
-    /// Reads the entire stream into a Result<VecU8, VecU8>.
+    /// Reads the entire stream into a `Result<Vec<u8>, Vec<u8>>`.
     ///
     /// The output buffer is pre-sized using the gzip ISIZE trailer, so for
     /// well-formed single-member input its capacity matches its length.
-    pub fn read_to_end(&mut self) -> Result<VecU8, VecU8> {
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>, Vec<u8>> {
         read_to_end_impl(&mut self.reader, self.size_hint)
     }
 
-    /// Reads the stream into a Result<VecU8, BoundedReadError>, failing with
+    /// Reads the stream into a `Result<Vec<u8>, BoundedReadError>`, failing with
     /// `BoundedReadErrorCode::OutOfRange` if the decompressed output exceeds
     /// `max_size` bytes.
-    pub fn read_to_end_bounded(&mut self, max_size: usize) -> Result<VecU8, BoundedReadError> {
+    pub fn read_to_end_bounded(&mut self, max_size: usize) -> Result<Vec<u8>, BoundedReadError> {
         read_to_end_bounded_impl(&mut self.reader, self.size_hint, max_size)
     }
 }
@@ -159,8 +161,8 @@ impl GzEncoder {
         Self { reader: Some(Flate2GzEncoder::new(buf_inner, level)) }
     }
 
-    /// Reads the entire stream into a Result<VecU8, VecU8>.
-    pub fn read_to_end(&mut self) -> Result<VecU8, VecU8> {
+    /// Reads the entire stream into a `Result<Vec<u8>, Vec<u8>>`.
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>, Vec<u8>> {
         read_to_end_impl(&mut self.reader, 0)
     }
 }
@@ -177,15 +179,15 @@ impl MultiGzDecoder {
         header_impl(self.reader.as_ref().and_then(|r| r.header()))
     }
 
-    /// Reads the entire stream into a Result<VecU8, VecU8>.
-    pub fn read_to_end(&mut self) -> Result<VecU8, VecU8> {
+    /// Reads the entire stream into a `Result<Vec<u8>, Vec<u8>>`.
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>, Vec<u8>> {
         read_to_end_impl(&mut self.reader, 0)
     }
 
-    /// Reads the stream into a Result<VecU8, BoundedReadError>, failing with
+    /// Reads the stream into a `Result<Vec<u8>, BoundedReadError>`, failing with
     /// `BoundedReadErrorCode::OutOfRange` if the decompressed output exceeds
     /// `max_size` bytes.
-    pub fn read_to_end_bounded(&mut self, max_size: usize) -> Result<VecU8, BoundedReadError> {
+    pub fn read_to_end_bounded(&mut self, max_size: usize) -> Result<Vec<u8>, BoundedReadError> {
         read_to_end_bounded_impl(&mut self.reader, 0, max_size)
     }
 }
@@ -212,8 +214,8 @@ mod tests {
 
         let mut decoder = GzDecoder::create(&compressed);
         let out = decoder.read_to_end().unwrap();
-        expect_eq!(out.as_vec(), &data);
-        expect_eq!(out.as_vec().capacity(), data.len());
+        expect_eq!(&out, &data);
+        expect_eq!(out.capacity(), data.len());
     }
 
     #[gtest]

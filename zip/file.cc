@@ -5,12 +5,13 @@
 #include <string>
 #include <variant>
 
-#include "crubit_helpers/string_conversions.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "support/rs_std/slice_ref.h"
+#include "support/rs_std/vec.h"
+#include "crubit_helpers/string_conversions.h"
 #include "converters.h"
 #include "reader_status.h"
 #include "crubit/rust.h"
@@ -28,8 +29,6 @@ absl::StatusOr<CompressionMethod> ToSecurityZipCompressionMethod(
       return CompressionMethod::kDeflated;
     case rust::CompressionMethod::Tag::Bzip2:
       return CompressionMethod::kBzip2;
-    case rust::CompressionMethod::Tag::Zstd:
-      return CompressionMethod::kZstd;
     case rust::CompressionMethod::Tag::Lzma:
       return CompressionMethod::kLzma;
     case rust::CompressionMethod::Tag::Xz:
@@ -66,7 +65,7 @@ absl::StatusOr<bool> IsDirImpl(const RustZipFile& zip) {
 template <typename RustZipFile>
 absl::StatusOr<std::string> GetFileNameImpl(const RustZipFile& zip) {
   ABSL_RETURN_IF_ERROR(CheckFileOpen(zip));
-  rust::VecU8 name_vec = zip.get_file_name();
+  rs::Vec<uint8_t> name_vec = zip.get_file_name();
   return std::string(security::crubit_helpers::StringViewFromVecU8(name_vec));
 }
 
@@ -80,7 +79,7 @@ absl::StatusOr<CompressionMethod> GetCompressionMethodImpl(
 template <typename RustZipFile>
 absl::StatusOr<std::string> GetCommentImpl(const RustZipFile& zip) {
   ABSL_RETURN_IF_ERROR(CheckFileOpen(zip));
-  rust::VecU8 comment_vec = zip.get_comment();
+  rs::Vec<uint8_t> comment_vec = zip.get_comment();
   return std::string(
       security::crubit_helpers::StringViewFromVecU8(comment_vec));
 }
@@ -197,7 +196,7 @@ absl::StatusOr<bool> ZipEntryMetadata::IsEncrypted() const {
 }
 absl::StatusOr<std::string> ZipEntryMetadata::GetFileName() const {
   ABSL_RETURN_IF_ERROR(CheckNone());
-  rust::VecU8 name_vec = metadata_.get_file_name();
+  rs::Vec<uint8_t> name_vec = metadata_.get_file_name();
   return std::string(security::crubit_helpers::StringViewFromVecU8(name_vec));
 }
 absl::StatusOr<CompressionMethod> ZipEntryMetadata::GetCompressionMethod()
@@ -207,7 +206,7 @@ absl::StatusOr<CompressionMethod> ZipEntryMetadata::GetCompressionMethod()
 }
 absl::StatusOr<std::string> ZipEntryMetadata::GetComment() const {
   ABSL_RETURN_IF_ERROR(CheckNone());
-  rust::VecU8 comment_vec = metadata_.get_comment();
+  rs::Vec<uint8_t> comment_vec = metadata_.get_comment();
   return std::string(
       security::crubit_helpers::StringViewFromVecU8(comment_vec));
 }

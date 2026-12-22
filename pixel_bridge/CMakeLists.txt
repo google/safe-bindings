@@ -9,6 +9,7 @@ project(pixel_bridge
   VERSION 0.1.0
   LANGUAGES CXX)
 
+set(CMAKE_SKIP_INSTALL_RULES ON)
 include(FetchContent)
 
 FetchContent_Declare(
@@ -26,20 +27,34 @@ corrosion_import_crate(MANIFEST_PATH rust/Cargo.toml)
 FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG 20260817.0
+  GIT_SHALLOW TRUE
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
 
 add_library(pixel_bridge pixel_bridge.cc pixel_bridge.h)
 target_include_directories(pixel_bridge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(pixel_bridge PRIVATE
-  rust
-  absl::check
-  absl::status
-  absl::statusor
-  absl::strings
-  absl::span
+target_link_libraries(pixel_bridge
+  PUBLIC
+    rust
+    absl::core_headers
+    absl::status
+    absl::statusor
+    absl::strings
+    absl::span
+  PRIVATE
+    absl::absl_check
 )
 
 add_executable(pixel_bridge_example main.cc)
-target_link_libraries(pixel_bridge_example PRIVATE rust pixel_bridge absl::statusor)
+target_link_libraries(pixel_bridge_example PRIVATE
+  pixel_bridge
+  absl::statusor
+  absl::strings
+)
+
+enable_testing()
+
+add_test(NAME pixel_bridge_example COMMAND pixel_bridge_example)
+set_tests_properties(pixel_bridge_example PROPERTIES LABELS example)

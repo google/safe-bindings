@@ -204,3 +204,42 @@ impl QuickWriter {
         Ok(self.writer.get_ref().as_slice())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[gtest]
+    fn test_basic_write() {
+        let mut writer = QuickWriter::new();
+        expect_true!(writer.write_start_document().is_ok());
+        expect_true!(writer.write_start_element(b"root").is_ok());
+        expect_true!(writer.write_attribute(b"id", b"123").is_ok());
+        expect_true!(writer.write_characters(b"hello").is_ok());
+        expect_true!(writer.write_end_element(b"root").is_ok());
+
+        let out = writer.content().expect("content failed");
+        expect_that!(
+            std::str::from_utf8(out).expect("utf8"),
+            eq(r#"<?xml version="1.0" encoding="UTF-8"?><root id="123">hello</root>"#)
+        );
+    }
+
+    #[gtest]
+    fn test_config_options() {
+        let config = QuickWriterConfig {
+            add_space_before_slash_in_empty_elements: true,
+            perform_indent: true,
+            indent_char: b' ',
+            indent_size: 2,
+        };
+        let mut writer = QuickWriter::new_with_config(config);
+        expect_true!(writer.write_start_element(b"root").is_ok());
+        expect_true!(writer.write_empty_element(b"child").is_ok());
+        expect_true!(writer.write_end_element(b"root").is_ok());
+
+        let out = writer.content().expect("content failed");
+        expect_that!(std::str::from_utf8(out).expect("utf8"), eq("<root>\n  <child />\n</root>"));
+    }
+}
