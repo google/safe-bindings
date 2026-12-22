@@ -56,6 +56,7 @@ add_library(xml_lib
 target_include_directories(xml_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(xml_lib
   PUBLIC
+    absl::any_invocable
     absl::die_if_null
     absl::status
     absl::statusor
@@ -64,6 +65,7 @@ target_link_libraries(xml_lib
     rust
   PRIVATE
     absl::absl_log
+    absl::cleanup
     absl::core_headers
     absl::overload
     absl::status_macros
@@ -105,6 +107,7 @@ gtest_discover_tests(quick_reader_test TEST_PREFIX "quick_reader_test.")
 add_executable(quick_writer_test quick_writer_test.cc)
 target_link_libraries(quick_writer_test PRIVATE
   xml_lib
+  absl::status
   absl::status_matchers
   absl::statusor
   absl::strings
