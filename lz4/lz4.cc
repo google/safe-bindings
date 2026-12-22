@@ -43,6 +43,10 @@ absl::string_view ToStringView(const rs::Vec<uint8_t>& v) {
   return absl::string_view(reinterpret_cast<const char*>(v.data()), v.size());
 }
 
+absl::string_view ToStringView(rs::SliceRef<const uint8_t> s) {
+  return absl::string_view(reinterpret_cast<const char*>(s.data()), s.size());
+}
+
 }  // namespace
 
 namespace block {
@@ -74,11 +78,10 @@ VecU8 CompressPrependSizeWithDict(absl::Span<const char> buffer,
 
 absl::StatusOr<size_t> CompressInto(absl::Span<const char> input,
                                     absl::Span<char> output) {
-  rs::Result<std::uint64_t, rs::Vec<uint8_t>> result =
-      rust::block::compress_into(ToConstSlice(input),
-                                             ToMutSlice(output));
+  auto result = rust::block::compress_into(ToConstSlice(input),
+                                                       ToMutSlice(output));
   if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
+    return absl::InvalidArgumentError(ToStringView(result.err().message()));
   }
   return std::move(result).value();
 }
@@ -86,11 +89,10 @@ absl::StatusOr<size_t> CompressInto(absl::Span<const char> input,
 absl::StatusOr<size_t> CompressIntoWithDict(absl::Span<const char> input,
                                             absl::Span<char> output,
                                             absl::Span<const char> dict) {
-  rs::Result<std::uint64_t, rs::Vec<uint8_t>> result =
-      rust::block::compress_into_with_dict(
-          ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict));
+  auto result = rust::block::compress_into_with_dict(
+      ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict));
   if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
+    return absl::InvalidArgumentError(ToStringView(result.err().message()));
   }
   return std::move(result).value();
 }
@@ -140,11 +142,10 @@ absl::StatusOr<VecU8> DecompressSizePrependedWithDict(
 
 absl::StatusOr<size_t> DecompressInto(absl::Span<const char> input,
                                       absl::Span<char> output) {
-  rs::Result<std::uint64_t, rs::Vec<uint8_t>> result =
-      rust::block::decompress_into(ToConstSlice(input),
-                                               ToMutSlice(output));
+  auto result = rust::block::decompress_into(ToConstSlice(input),
+                                                         ToMutSlice(output));
   if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
+    return absl::InvalidArgumentError(ToStringView(result.err().message()));
   }
   return std::move(result).value();
 }
@@ -152,11 +153,10 @@ absl::StatusOr<size_t> DecompressInto(absl::Span<const char> input,
 absl::StatusOr<size_t> DecompressIntoWithDict(absl::Span<const char> input,
                                               absl::Span<char> output,
                                               absl::Span<const char> dict) {
-  rs::Result<std::uint64_t, rs::Vec<uint8_t>> result =
-      rust::block::decompress_into_with_dict(
-          ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict));
+  auto result = rust::block::decompress_into_with_dict(
+      ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict));
   if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
+    return absl::InvalidArgumentError(ToStringView(result.err().message()));
   }
   return std::move(result).value();
 }
