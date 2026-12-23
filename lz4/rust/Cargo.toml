@@ -8,5 +8,9 @@ license-file = "../../LICENSE"
 path = "lib.rs"
 doctest = false
 
+[features]
+default = ["std"]
+std = ["lz4_flex/std", "lz4_flex/frame"]
+
 [dependencies]
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "frame", "checked-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
