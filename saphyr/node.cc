@@ -13,9 +13,9 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/str_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/str_ref.h"
+#include "support/rs/vec.h"
 #include "crubit_helpers/string_conversions.h"
 #include "crubit/rust.h"
 
@@ -37,7 +37,7 @@ NodeView NodeView::operator[](size_t index) const {
   return NodeView(val.has_value() ? *val : rust::NodeView());
 }
 
-NodeView NodeView::operator[](rs_std::StrRef key) const {
+NodeView NodeView::operator[](rs::StrRef key) const {
   auto val = view_.get_at_key(key);
   return NodeView(val.has_value() ? *val : rust::NodeView());
 }
@@ -50,7 +50,7 @@ NodeView NodeView::operator[](const char* key) const {
 }
 
 NodeView NodeView::operator[](absl::string_view key) const {
-  std::optional<rs_std::StrRef> utf8_key = rs_std::StrRef::FromUtf8(key);
+  std::optional<rs::StrRef> utf8_key = rs::StrRef::FromUtf8(key);
   if (!utf8_key.has_value()) {
     return NodeView();
   }
@@ -113,9 +113,9 @@ std::optional<absl::string_view> NodeView::as_optional<absl::string_view>()
 
 template <>
 std::optional<std::string> NodeView::as_optional<std::string>() const {
-  if (std::optional<rs_std::StrRef> sv = view_.as_str(); sv.has_value()) {
+  if (std::optional<rs::StrRef> sv = view_.as_str(); sv.has_value()) {
     // `*sv` is safe to dereference because `sv.has_value()` is true, and the
-    // `rs_std::StrRef` borrows from the node referenced by `view_`, which stays
+    // `rs::StrRef` borrows from the node referenced by `view_`, which stays
     // alive while `std::string` copies the referenced characters.
     return std::string(*sv);
   }
@@ -128,8 +128,7 @@ std::optional<double> NodeView::as_optional<double>() const {
 }
 
 absl::StatusOr<std::string> NodeView::Dump() const {
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      rust::dump(view_);
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result = rust::dump(view_);
   if (!result.has_value()) {
     return absl::InternalError(StringViewFromVecU8(std::move(result).err()));
   }
@@ -153,7 +152,7 @@ size_t Node::size() const { return node_.len(); }
 bool Node::IsEmpty() const { return node_.is_empty(); }
 Node::operator bool() const { return IsDefined(); }
 
-NodeView Node::operator[](rs_std::StrRef key) const {
+NodeView Node::operator[](rs::StrRef key) const {
   auto val = node_.get_at_key(key);
   return NodeView(val.has_value() ? *val : rust::NodeView());
 }
@@ -166,7 +165,7 @@ NodeView Node::operator[](const char* key) const {
 }
 
 NodeView Node::operator[](absl::string_view key) const {
-  std::optional<rs_std::StrRef> utf8_key = rs_std::StrRef::FromUtf8(key);
+  std::optional<rs::StrRef> utf8_key = rs::StrRef::FromUtf8(key);
   if (!utf8_key.has_value()) {
     return NodeView();
   }
@@ -183,7 +182,7 @@ std::optional<NodeView> Node::Get(size_t index) const {
   return std::nullopt;
 }
 
-std::optional<NodeView> Node::Get(rs_std::StrRef key) const {
+std::optional<NodeView> Node::Get(rs::StrRef key) const {
   if (auto val = node_.get_at_key(key); val.has_value()) {
     return std::make_optional(NodeView(*val));
   }
@@ -214,9 +213,8 @@ std::ostream& operator<<(std::ostream& out, const Node& node) {
 }
 
 // Load functions
-absl::StatusOr<Node> Load(rs_std::StrRef input) {
-  rs_std::Result<rust::NodeOwned, rs::Vec<uint8_t>> result =
-      rust::load(input);
+absl::StatusOr<Node> Load(rs::StrRef input) {
+  rs::Result<rust::NodeOwned, rs::Vec<uint8_t>> result = rust::load(input);
   if (!result.has_value()) {
     return absl::InvalidArgumentError(
         StringViewFromVecU8(std::move(result).err()));
@@ -230,7 +228,7 @@ absl::StatusOr<Node> Load(rs_std::StrRef input) {
 }
 
 absl::StatusOr<Node> Load(absl::string_view input) {
-  std::optional<rs_std::StrRef> utf8_input = rs_std::StrRef::FromUtf8(input);
+  std::optional<rs::StrRef> utf8_input = rs::StrRef::FromUtf8(input);
   if (!utf8_input.has_value()) {
     return absl::InvalidArgumentError("YAML input is not valid UTF-8");
   }
@@ -257,13 +255,13 @@ rust::YamlOwned ToYaml(bool value) {
   return rust::yaml_owned_from_bool(value);
 }
 rust::YamlOwned ToYaml(const char* value) {
-  // Ideally, we would accept `rs_std::StrRef` directly, but the compiler
+  // Ideally, we would accept `rs::StrRef` directly, but the compiler
   // prefers the built-in `const char*` -> `bool` conversion over a
-  // user-defined conversion to `rs_std::StrRef`. Using `const char*` provides
+  // user-defined conversion to `rs::StrRef`. Using `const char*` provides
   // an exact match for string literals, and we validate non-null and UTF-8
   // before crossing into Rust.
-  std::optional<rs_std::StrRef> utf8_value =
-      rs_std::StrRef::FromUtf8(ABSL_DIE_IF_NULL(value));
+  std::optional<rs::StrRef> utf8_value =
+      rs::StrRef::FromUtf8(ABSL_DIE_IF_NULL(value));
   ABSL_CHECK(utf8_value.has_value()) << "ToYaml input must be valid UTF-8";
   return rust::yaml_owned_from_str(*utf8_value);
 }

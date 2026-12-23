@@ -10,9 +10,9 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/unit.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/unit.h"
+#include "support/rs/vec.h"
 #include "crubit_helpers/string_conversions.h"
 #include "gzip_test_util.h"
 #include "crubit/rust.h"
@@ -35,8 +35,7 @@ absl::StatusOr<std::string> Flate2ReaderCompress(absl::string_view input) {
       absl::Span<const uint8_t>(reinterpret_cast<const uint8_t*>(input.data()),
                                 input.size()),
       rust::Compression::best());
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      encoder.read_to_end();
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result = encoder.read_to_end();
   if (!result.has_value()) {
     return absl::InternalError(StringViewFromVecU8(std::move(result).err()));
   }
@@ -47,8 +46,7 @@ absl::StatusOr<std::string> Flate2ReaderDecompress(
     absl::string_view compressed) {
   auto decoder = rust::read::GzDecoder::create(absl::Span<const uint8_t>(
       reinterpret_cast<const uint8_t*>(compressed.data()), compressed.size()));
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      decoder.read_to_end();
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result = decoder.read_to_end();
   if (!result.has_value()) {
     return absl::InternalError(StringViewFromVecU8(std::move(result).err()));
   }
@@ -58,14 +56,14 @@ absl::StatusOr<std::string> Flate2ReaderDecompress(
 absl::StatusOr<std::string> Flate2WriterCompress(absl::string_view input) {
   auto encoder =
       rust::write::GzEncoder::create(rust::Compression::best());
-  rs_std::Result<rs_std::unit_t, rs::Vec<uint8_t>> write_result =
+  rs::Result<rs::unit_t, rs::Vec<uint8_t>> write_result =
       encoder.write_all(absl::Span<const uint8_t>(
           reinterpret_cast<const uint8_t*>(input.data()), input.size()));
   if (!write_result.has_value()) {
     return absl::InternalError(
         StringViewFromVecU8(std::move(write_result).err()));
   }
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> encode_result =
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> encode_result =
       encoder.finish();
   if (!encode_result.has_value()) {
     return absl::InternalError(
@@ -77,7 +75,7 @@ absl::StatusOr<std::string> Flate2WriterCompress(absl::string_view input) {
 absl::StatusOr<std::string> Flate2WriterDecompress(
     absl::string_view compressed) {
   auto decoder = rust::write::GzDecoder::create();
-  rs_std::Result<rs_std::unit_t, rs::Vec<uint8_t>> write_result =
+  rs::Result<rs::unit_t, rs::Vec<uint8_t>> write_result =
       decoder.write_all(absl::Span<const uint8_t>(
           reinterpret_cast<const uint8_t*>(compressed.data()),
           compressed.size()));
@@ -85,7 +83,7 @@ absl::StatusOr<std::string> Flate2WriterDecompress(
     return absl::InternalError(
         StringViewFromVecU8(std::move(write_result).err()));
   }
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> decode_result =
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> decode_result =
       decoder.finish();
   if (!decode_result.has_value()) {
     return absl::InternalError(

@@ -13,23 +13,23 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/option.h"
-#include "support/rs_std/result.h"
+#include "support/rs/option.h"
+#include "support/rs/result.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/str_ref.h"
 #include "crubit/alloc.h"
 #include "crubit/std.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/str_ref.h"
 #include "crubit/rust.h"
 
 namespace security::xml {
 
 namespace {
 
+using ::rs::Option;
+using ::rs::Result;
+using ::rs::SliceRef;
+using ::rs::StrRef;
 using ::rs::alloc::string::String;
-using ::rs_std::Option;
-using ::rs_std::Result;
-using ::rs_std::SliceRef;
-using ::rs_std::StrRef;
 using ::rust::xmltree_bindings::NodeId;
 using ::rust::xmltree_bindings::ParseError;
 using ::rust::xmltree_bindings::TreeError;

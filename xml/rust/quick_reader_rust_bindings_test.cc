@@ -4,10 +4,10 @@
 #include <string>
 #include <utility>
 
-#include "support/rs_std/option.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/str_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/option.h"
+#include "support/rs/result.h"
+#include "support/rs/str_ref.h"
+#include "support/rs/vec.h"
 #include "crubit_helpers/string_conversions.h"
 
 // Workaround for Crubit bug with serde re-exports (b/262052635).
@@ -43,14 +43,13 @@ using ::rust::Range;
 using ::rust::ReaderConfig;
 using ::rust::ResolvedName;
 using ResultQuickReader =
-    ::rs_std::Result<::rust::QuickReader, ::rust::XmlError>;
+    ::rs::Result<::rust::QuickReader, ::rust::XmlError>;
 using ResultXmlEvent =
-    ::rs_std::Result<::rust::XmlEvent, ::rust::XmlError>;
+    ::rs::Result<::rust::XmlEvent, ::rust::XmlError>;
 using ResultResolvedName =
-    ::rs_std::Result<::rust::ResolvedName, ::rust::XmlError>;
+    ::rs::Result<::rust::ResolvedName, ::rust::XmlError>;
 using ResultAttribute =
-    ::rs_std::Result<::rs_std::Option<::rust::Attribute>,
-                     ::rs_std::Vec<uint8_t>>;
+    ::rs::Result<::rs::Option<::rust::Attribute>, ::rs::Vec<uint8_t>>;
 using ::rust::XmlEvent;
 using ::security::crubit_helpers::StringViewFromVecU8;
 using ::testing::Eq;
@@ -65,7 +64,7 @@ MATCHER_P(VecU8Is, expected, "") {
 TEST(QuickReaderBindingsTests, SmokeTest) {
   static constexpr absl::string_view kXml = "<test b='c'>inner</test>";
 
-  ResultQuickReader reader_result = QuickReader::create(rs_std::StrRef(kXml));
+  ResultQuickReader reader_result = QuickReader::create(rs::StrRef(kXml));
   ASSERT_TRUE(reader_result.has_value());
   QuickReader reader = std::move(reader_result).value();
 
@@ -127,7 +126,7 @@ TEST(QuickReaderBindingsTests, SmokeTest) {
 TEST(QuickReaderBindingsTests, WhitespaceInAttributeValues) {
   static constexpr absl::string_view kXml = "<a b='\tc\r \n\r\nd'/>";
 
-  ResultQuickReader reader_result = QuickReader::create(rs_std::StrRef(kXml));
+  ResultQuickReader reader_result = QuickReader::create(rs::StrRef(kXml));
   ASSERT_TRUE(reader_result.has_value());
   QuickReader reader = std::move(reader_result).value();
 
@@ -153,7 +152,7 @@ TEST(QuickReaderBindingsTests, Namespaces) {
       "<some:test other:b='c' xmlns:some='http://some.org' "
       "xmlns:other='http://other.com' xmlns='example' "
       "xmlns:-='invalid'>inner</some:test>";
-  ResultQuickReader reader_result = QuickReader::create(rs_std::StrRef(kXml));
+  ResultQuickReader reader_result = QuickReader::create(rs::StrRef(kXml));
   ASSERT_TRUE(reader_result.has_value());
   QuickReader reader = std::move(reader_result).value();
 
@@ -163,7 +162,7 @@ TEST(QuickReaderBindingsTests, Namespaces) {
   XmlEvent event1 = std::move(result1).value();
   ASSERT_EQ(event1.event_type().tag, EventType::Tag::Start);
   EXPECT_THAT(event1.local_name(), VecU8Is("test"));
-  std::optional<rs_std::Vec<uint8_t>> np = event1.namespace_prefix();
+  std::optional<rs::Vec<uint8_t>> np = event1.namespace_prefix();
   EXPECT_THAT(event1.namespace_prefix(),
               Optional(VecU8Is(absl::string_view("some", 4))));
   ResultResolvedName resolved_result1 = reader.resolve_tag(event1.qname());
@@ -239,7 +238,7 @@ TEST(QuickReaderBindingsTests, NamespacesYieldXmlnsAttributes) {
   ReaderConfig config;
   config.yield_xmlns_attributes = true;
   ResultQuickReader reader_result =
-      QuickReader::create_with_config(rs_std::StrRef(kXml), std::move(config));
+      QuickReader::create_with_config(rs::StrRef(kXml), std::move(config));
   ASSERT_TRUE(reader_result.has_value());
   QuickReader reader = std::move(reader_result).value();
 
@@ -389,7 +388,7 @@ TEST_P(QuickReaderBindingsSubtreeRangeTest, SubtreeRange) {
   static constexpr absl::string_view kBody =
       "<outer><middle><inner>X</inner></middle><empty/></outer>";
   const std::string xml = absl::StrCat(GetParam(), kBody);
-  std::optional<rs_std::StrRef> str_ref = rs_std::StrRef::FromUtf8(xml);
+  std::optional<rs::StrRef> str_ref = rs::StrRef::FromUtf8(xml);
   ASSERT_TRUE(str_ref.has_value());
 
   ResultQuickReader reader_result = QuickReader::create(*str_ref);
@@ -469,7 +468,7 @@ TEST(QuickReaderBindingsTests, SubtreeRangeOff) {
   ReaderConfig config;
   config.xml_substrings = false;
   ResultQuickReader reader_result =
-      QuickReader::create_with_config(rs_std::StrRef(kXml), std::move(config));
+      QuickReader::create_with_config(rs::StrRef(kXml), std::move(config));
   ASSERT_TRUE(reader_result.has_value());
   QuickReader reader = std::move(reader_result).value();
 
@@ -496,7 +495,7 @@ TEST(QuickReaderBindingsTests, Content) {
       "<?xml version = '1.0' ?><a><![CDATA[ CDATA section ]]>text<?processing "
       "instruction >:-<~ ?><!-- comment -->&myentity;</a>";
 
-  ResultQuickReader reader_result = QuickReader::create(rs_std::StrRef(kXml));
+  ResultQuickReader reader_result = QuickReader::create(rs::StrRef(kXml));
   ASSERT_TRUE(reader_result.has_value());
   QuickReader reader = std::move(reader_result).value();
 
@@ -566,7 +565,7 @@ using QuickReaderBindingsEncTest = ::testing::TestWithParam<EncodingTestParam>;
 
 TEST_P(QuickReaderBindingsEncTest, ExtractEncodings) {
   const EncodingTestParam& param = GetParam();
-  std::optional<rs_std::Vec<uint8_t>> encoding =
+  std::optional<rs::Vec<uint8_t>> encoding =
       rust::get_xml_encoding(param.xml);
   if (param.encoding.has_value()) {
     EXPECT_THAT(encoding, Optional(VecU8Is(*param.encoding)));
@@ -615,7 +614,7 @@ INSTANTIATE_TEST_SUITE_P(
 TEST(QuickReaderBindingsTests, LongTagNameRejected) {
   std::string long_tag(50001, 'a');
   std::string xml = absl::StrCat("<", long_tag, "/>");
-  auto str_ref = rs_std::StrRef::FromUtf8(xml);
+  auto str_ref = rs::StrRef::FromUtf8(xml);
   ASSERT_TRUE(str_ref.has_value());
   ResultQuickReader reader_result = QuickReader::create(*str_ref);
   ASSERT_TRUE(reader_result.has_value());
@@ -642,16 +641,16 @@ TEST(QuickReaderBindingsTests, IllegalXmlCharactersRejected) {
         absl::string_view("<p:a xmlns:p=\"http://good.example/\0"
                           "@evil.example\"/>",
                           51)}) {
-    std::optional<rs_std::StrRef> str_ref = rs_std::StrRef::FromUtf8(xml);
+    std::optional<rs::StrRef> str_ref = rs::StrRef::FromUtf8(xml);
     ASSERT_TRUE(str_ref.has_value());
     ResultQuickReader reader_result = QuickReader::create(*str_ref);
     EXPECT_FALSE(reader_result.has_value());
   }
-  EXPECT_FALSE(rs_std::StrRef::FromUtf8("<a>&\xed\xa0\x80;</a>").has_value());
+  EXPECT_FALSE(rs::StrRef::FromUtf8("<a>&\xed\xa0\x80;</a>").has_value());
 
   for (absl::string_view xml : {absl::string_view("<a>&#0;</a>"),
                                 absl::string_view("<a>&#xFFFF;</a>")}) {
-    std::optional<rs_std::StrRef> str_ref = rs_std::StrRef::FromUtf8(xml);
+    std::optional<rs::StrRef> str_ref = rs::StrRef::FromUtf8(xml);
     ASSERT_TRUE(str_ref.has_value());
     ResultQuickReader reader_result = QuickReader::create(*str_ref);
     ASSERT_TRUE(reader_result.has_value());
@@ -664,7 +663,7 @@ TEST(QuickReaderBindingsTests, IllegalXmlCharactersRejected) {
 
   for (absl::string_view xml : {absl::string_view("<a x=\"&#0;\"/>"),
                                 absl::string_view("<a xmlns=\"&#0;\"/>")}) {
-    std::optional<rs_std::StrRef> str_ref = rs_std::StrRef::FromUtf8(xml);
+    std::optional<rs::StrRef> str_ref = rs::StrRef::FromUtf8(xml);
     ASSERT_TRUE(str_ref.has_value());
     ResultQuickReader reader_result = QuickReader::create(*str_ref);
     ASSERT_TRUE(reader_result.has_value());

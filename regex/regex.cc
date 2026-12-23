@@ -13,9 +13,10 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/str_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/str_ref.h"
+#include "support/rs/vec.h"
 #include "regex_internal.h"
 #include "crubit/regex_cpp_bindings.h"
 
@@ -84,10 +85,10 @@ absl::StatusOr<std::string> RewriteWithOptions(absl::string_view pattern,
 
     auto rewrite_result = std::move(rewriter).finish();
     if (!rewrite_result.has_value()) {
-      const rs_std::Vec<uint8_t>& err = rewrite_result.err();
+      const rs::Vec<uint8_t>& err = rewrite_result.err();
       return absl::InternalError(internal::AsStr(err));
     }
-    const rs_std::Vec<uint8_t>& val = rewrite_result.value();
+    const rs::Vec<uint8_t>& val = rewrite_result.value();
     result = internal::AsString(val);
   }
   return result;
@@ -98,7 +99,7 @@ absl::StatusOr<std::string> RewriteWithOptions(absl::string_view pattern,
 std::optional<Match> Captures::Get(absl::string_view name) const {
   // The regex crate takes the capture name as a `str`, even when using
   // regex::bytes (as we do). Therefore we must validate `name` as UTF-8.
-  std::optional<rs_std::StrRef> name_ref = rs_std::StrRef::FromUtf8(name);
+  std::optional<rs::StrRef> name_ref = rs::StrRef::FromUtf8(name);
   if (!name_ref.has_value()) {
     return std::nullopt;
   }
@@ -135,10 +136,10 @@ absl::StatusOr<Regex> Regex::Compile(absl::string_view pattern,
   if (options.nest_limit.has_value()) {
     builder.nest_limit(*options.nest_limit);
   }
-  rs_std::Result<regex_cpp_bindings::Regex, rs_std::Vec<uint8_t>> result =
+  rs::Result<regex_cpp_bindings::Regex, rs::Vec<uint8_t>> result =
       std::move(builder).build();
   if (!result.has_value()) {
-    const rs_std::Vec<uint8_t>& err = result.err();
+    const rs::Vec<uint8_t>& err = result.err();
     return absl::InvalidArgumentError(internal::AsStr(err));
   }
   return Regex(std::move(result).value());
@@ -248,7 +249,7 @@ absl::StatusOr<RegexSet> RegexSet::Compile(
   }
 
   // Create a vector of SliceRefs to match what RegexSetBuilder expects.
-  std::vector<rs_std::SliceRef<const std::uint8_t>> final_patterns;
+  std::vector<rs::SliceRef<const std::uint8_t>> final_patterns;
   final_patterns.reserve(patterns.size());
   for (const std::string& s : rewritten_strings) {
     final_patterns.push_back(internal::AsSlice(s));
@@ -274,10 +275,10 @@ absl::StatusOr<RegexSet> RegexSet::Compile(
   if (options.nest_limit.has_value()) {
     builder.nest_limit(*options.nest_limit);
   }
-  rs_std::Result<regex_cpp_bindings::RegexSet, rs_std::Vec<uint8_t>> result =
+  rs::Result<regex_cpp_bindings::RegexSet, rs::Vec<uint8_t>> result =
       std::move(builder).build();
   if (!result.has_value()) {
-    const rs_std::Vec<uint8_t>& err = result.err();
+    const rs::Vec<uint8_t>& err = result.err();
     return absl::InvalidArgumentError(internal::AsStr(err));
   }
   return RegexSet(std::move(result).value());

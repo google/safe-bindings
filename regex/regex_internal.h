@@ -13,8 +13,8 @@
 #include "absl/log/absl_check.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/vec.h"
 #include "crubit/regex_cpp_bindings.h"
 
 namespace security::regex {
@@ -23,22 +23,22 @@ class Match;
 
 namespace internal {
 
-inline rs_std::SliceRef<const std::uint8_t> AsSlice(absl::string_view s) {
-  return rs_std::SliceRef<const std::uint8_t>(absl::Span<const std::uint8_t>(
+inline rs::SliceRef<const std::uint8_t> AsSlice(absl::string_view s) {
+  return rs::SliceRef<const std::uint8_t>(absl::Span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
 }
 
-inline absl::string_view AsStringView(rs_std::SliceRef<const std::uint8_t> s) {
+inline absl::string_view AsStringView(rs::SliceRef<const std::uint8_t> s) {
   if (s.data() == nullptr) return {};
   return absl::string_view(reinterpret_cast<const char*>(s.data()), s.size());
 }
 
-inline absl::string_view AsStr(const rs_std::Vec<uint8_t>& v) {
+inline absl::string_view AsStr(const rs::Vec<uint8_t>& v) {
   if (v.data() == nullptr) return {};
   return absl::string_view(reinterpret_cast<const char*>(v.data()), v.size());
 }
 
-inline std::string AsString(const rs_std::Vec<uint8_t>& v) {
+inline std::string AsString(const rs::Vec<uint8_t>& v) {
   if (v.data() == nullptr) return {};
   return std::string(reinterpret_cast<const char*>(v.data()), v.size());
 }
@@ -79,10 +79,9 @@ struct MapOptionalHelper<std::optional<T>, Inner> {
 };
 
 template <>
-struct MapOptionalHelper<absl::string_view,
-                         rs_std::SliceRef<const std::uint8_t>> {
+struct MapOptionalHelper<absl::string_view, rs::SliceRef<const std::uint8_t>> {
   static std::optional<absl::string_view> Map(
-      std::optional<rs_std::SliceRef<const std::uint8_t>> opt) {
+      std::optional<rs::SliceRef<const std::uint8_t>> opt) {
     if (opt.has_value()) {
       return AsStringView(*opt);
     } else {
@@ -92,9 +91,8 @@ struct MapOptionalHelper<absl::string_view,
 };
 
 template <>
-struct MapOptionalHelper<std::string, rs_std::Vec<uint8_t>> {
-  static std::optional<std::string> Map(
-      std::optional<rs_std::Vec<uint8_t>> opt) {
+struct MapOptionalHelper<std::string, rs::Vec<uint8_t>> {
+  static std::optional<std::string> Map(std::optional<rs::Vec<uint8_t>> opt) {
     if (opt.has_value()) {
       return AsString(*opt);
     } else {

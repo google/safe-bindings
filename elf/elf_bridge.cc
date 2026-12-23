@@ -18,8 +18,8 @@ namespace elf_bridge {
 namespace {
 
 // Unwraps `rs::Movable<T>` wrappers produced under Crubit's
-// `movable_return_values` feature while passing bare `rs_std::Result` /
-// `rs_std::Option` values through unchanged.
+// `movable_return_values` feature while passing bare `rs::Result` /
+// `rs::Option` values through unchanged.
 template <typename T>
 decltype(auto) UnwrapMovable(T&& x) {
   if constexpr (requires { x.has_value(); }) {

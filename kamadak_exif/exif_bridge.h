@@ -16,8 +16,8 @@
 #include "absl/container/chunked_queue.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/vec.h"
 
 namespace security::exif_bridge {
 
@@ -752,9 +752,9 @@ class Writer final {
   struct IfdStorage {
     std::vector<uint8_t> jpeg;
     std::vector<std::vector<uint8_t>> tiles;
-    std::vector<rs_std::SliceRef<const uint8_t>> tiles_refs;
+    std::vector<rs::SliceRef<const uint8_t>> tiles_refs;
     std::vector<std::vector<uint8_t>> strips;
-    std::vector<rs_std::SliceRef<const uint8_t>> strips_refs;
+    std::vector<rs::SliceRef<const uint8_t>> strips_refs;
   };
 
   /**
