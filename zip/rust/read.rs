@@ -2,12 +2,16 @@
 // BufferedZipArchive and FsZipArchive manually.
 
 use crate::callback_reader::CallbackReader;
-use crate::{BufferedZipFile, CallbackZipFile, FsZipFile, ZipEntryMetadata, ZipError};
+use crate::{
+    BufferedZipFile, CallbackZipFile, CompressionMethod, FsZipFile, ZipEntryMetadata, ZipError,
+};
 use std::fmt::{Debug, Formatter};
 use std::fs::File;
 use std::io::{Cursor, IoSliceMut, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use zip::read::{ArchiveOffset, Config, ZipArchiveMetadata, ZipFile as WrappedZipFile};
+use zip::result::ZipResult;
 use zip::ZipArchive as WrappedZipArchive;
 
 /// An open archive's central directory, kept beside the reader rather than
@@ -130,35 +134,84 @@ impl FileIdentity {
     }
 }
 
+/// Wraps a reader with an optional shared poison flag. When the flag is set,
+/// `Read` returns `Ok(0)` immediately so dropping a rejected streaming
+/// `ZipFile` exits in O(1) instead of draining the entry's payload.
+#[derive(Clone, Debug)]
+pub(crate) struct PoisonableReader<R> {
+    inner: R,
+    poisoned: Option<Arc<AtomicBool>>,
+}
+
+impl<R> PoisonableReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, poisoned: None }
+    }
+
+    fn new_with_poison(inner: R, poisoned: Arc<AtomicBool>) -> Self {
+        Self { inner, poisoned: Some(poisoned) }
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.as_ref().is_some_and(|p| p.load(Ordering::Acquire))
+    }
+}
+
+impl<R: Read> Read for PoisonableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.is_poisoned() {
+            return Ok(0);
+        }
+        self.inner.read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> std::io::Result<usize> {
+        if self.is_poisoned() {
+            return Ok(0);
+        }
+        self.inner.read_vectored(bufs)
+    }
+}
+
+impl<R: Seek> Seek for PoisonableReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        self.inner.stream_position()
+    }
+}
+
 /// A `File` wrapper that implements `Clone` by adopting a freshly opened
 /// descriptor staged in its `CloneSlot`, allowing `zip::ZipArchive<FsReader>`
 /// to clone its parsed central directory (`Arc<ZipArchiveMetadata>`) in safe
 /// Rust without reparsing.
 #[derive(Debug)]
-pub(crate) struct FsReader {
+pub(crate) struct CloneableFile {
     file: File,
     clone_slot: Option<Arc<CloneSlot<File>>>,
 }
 
-impl FsReader {
-    fn with_clone_slot(file: File, clone_slot: Arc<CloneSlot<File>>) -> Self {
+impl CloneableFile {
+    fn new_with_clone_slot(file: File, clone_slot: Arc<CloneSlot<File>>) -> Self {
         Self { file, clone_slot: Some(clone_slot) }
     }
 
-    fn uncloneable(file: File) -> Self {
+    fn new_uncloneable(file: File) -> Self {
         Self { file, clone_slot: None }
     }
 }
 
-impl Clone for FsReader {
+impl Clone for CloneableFile {
     fn clone(&self) -> Self {
-        let slot = self.clone_slot.as_ref().expect("FsReader::clone requires a clone slot");
-        let file = slot.take_staged().expect("FsReader::clone requires a staged File");
+        let slot = self.clone_slot.as_ref().expect("CloneableFile::clone requires a clone slot");
+        let file = slot.take_staged().expect("CloneableFile::clone requires a staged File");
         Self { file, clone_slot: Some(Arc::clone(slot)) }
     }
 }
 
-impl Read for FsReader {
+impl Read for CloneableFile {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.file.read(buf)
     }
@@ -168,7 +221,7 @@ impl Read for FsReader {
     }
 }
 
-impl Seek for FsReader {
+impl Seek for CloneableFile {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(pos)
     }
@@ -178,9 +231,12 @@ impl Seek for FsReader {
     }
 }
 
+pub(crate) type BufferedReader = PoisonableReader<Cursor<Vec<u8>>>;
+pub(crate) type FsReader = PoisonableReader<CloneableFile>;
+
 #[derive(Default)]
 pub struct BufferedZipArchive {
-    reader: Option<Box<WrappedZipArchive<Cursor<Vec<u8>>>>>,
+    reader: Option<Box<WrappedZipArchive<BufferedReader>>>,
     central_directory: CentralDirectory,
 }
 
@@ -222,8 +278,7 @@ impl BufferedZipArchive {
         if self.reader.is_some() {
             return Err(ZipError::failed_precondition("Zip archive is already open"));
         }
-        let cursor = Cursor::new(data.to_vec());
-        let reader = WrappedZipArchive::new(cursor)
+        let reader = WrappedZipArchive::new(BufferedReader::new(Cursor::new(data.to_vec())))
             .map_err(|e| ZipError::from_zip_error(e).with_context("Failed to open zip buffer"))?;
         self.central_directory = CentralDirectory::new(&reader);
         self.reader = Some(Box::new(reader));
@@ -338,7 +393,8 @@ impl FsZipArchive {
         let identity = FileIdentity::of(&file)
             .map_err(|e| ZipError::from_io_error(e).with_context("Failed to open zip archive"))?;
         let clone_slot = Arc::new(CloneSlot::default());
-        let fs_reader = FsReader::with_clone_slot(file, Arc::clone(&clone_slot));
+        let fs_reader =
+            FsReader::new(CloneableFile::new_with_clone_slot(file, Arc::clone(&clone_slot)));
         let reader = WrappedZipArchive::new(fs_reader)
             .map_err(|e| ZipError::from_zip_error(e).with_context("Failed to open zip archive"))?;
         self.central_directory = CentralDirectory::new(&reader);
@@ -748,6 +804,24 @@ impl CallbackZipArchive {
     }
 }
 
+/// Verifies that `file` uses one of the compression methods this wrapper
+/// exposes (`Stored`, `Deflated`, `Bzip2`, `Lzma`, `Xz`).
+///
+/// Starting in zip 9.2 (lazy decompressor instantiation), `by_index` and
+/// `read_zipfile_from_stream` no longer eagerly reject unsupported compression
+/// methods at open time, and builds with extra crate features enabled (such as
+/// `zstd`, `deflate64`, or `ppmd`) would otherwise allow decoding codecs
+/// outside our supported allowlist.
+fn ensure_supported_compression<R: Read>(file: &WrappedZipFile<'_, R>) -> Result<(), ZipError> {
+    if CompressionMethod::from_zip_crate(file.compression()) == CompressionMethod::Unsupported {
+        return Err(ZipError::unimplemented(format!(
+            "Unsupported compression method: {}",
+            file.compression()
+        )));
+    }
+    Ok(())
+}
+
 fn get_file_by_index_impl<'a, R: Read + Seek>(
     reader: &'a mut Option<Box<WrappedZipArchive<R>>>,
     index: usize,
@@ -755,8 +829,40 @@ fn get_file_by_index_impl<'a, R: Read + Seek>(
 ) -> Result<WrappedZipFile<'a, R>, ZipError> {
     let reader =
         reader.as_mut().ok_or_else(|| ZipError::failed_precondition("Zip archive is not open"))?;
-    let result = if raw { reader.by_index_raw(index) } else { reader.by_index(index) };
-    result.map_err(ZipError::from_zip_error)
+    let file = if raw { reader.by_index_raw(index) } else { reader.by_index(index) }
+        .map_err(ZipError::from_zip_error)?;
+    if !raw {
+        ensure_supported_compression(&file)?;
+    }
+    Ok(file)
+}
+
+/// Validates the outcome of `zip::read::read_zipfile_from_stream*`, enforcing
+/// the supported compression-method allowlist and updating `finished`/`poisoned`
+/// state. Setting `poisoned` before dropping a rejected `ZipFile` short-circuits
+/// `ZipFile::drop`'s drain loop via the shared flag in `BufferedReader`/`FsReader`.
+fn finish_stream_read_result<'a, R: Read>(
+    result: ZipResult<Option<WrappedZipFile<'a, R>>>,
+    finished: &mut bool,
+    poisoned: &AtomicBool,
+) -> Result<Option<WrappedZipFile<'a, R>>, ZipError> {
+    match result {
+        Ok(Some(file)) => {
+            if let Err(e) = ensure_supported_compression(&file) {
+                poisoned.store(true, Ordering::Release);
+                return Err(e);
+            }
+            Ok(Some(file))
+        }
+        Ok(None) => {
+            *finished = true;
+            Ok(None)
+        }
+        Err(e) => {
+            poisoned.store(true, Ordering::Release);
+            Err(ZipError::from_zip_error(e))
+        }
+    }
 }
 
 /// Shared body of `read_next_file` / `read_next_file_with_compressed_size` for
@@ -777,13 +883,13 @@ fn get_file_by_index_impl<'a, R: Read + Seek>(
 fn read_next_file_impl<'a, R: Read>(
     reader: &'a mut Option<Box<R>>,
     finished: &mut bool,
-    poisoned: &mut bool,
+    poisoned: &AtomicBool,
     compressed_size: Option<u64>,
 ) -> Result<Option<WrappedZipFile<'a, R>>, ZipError> {
     if *finished {
         return Ok(None);
     }
-    if *poisoned {
+    if poisoned.load(Ordering::Acquire) {
         return Err(ZipError::failed_precondition(
             "Zip stream reader is unusable after an earlier read error",
         ));
@@ -796,34 +902,25 @@ fn read_next_file_impl<'a, R: Read>(
         Some(size) => zip::read::read_zipfile_from_stream_with_compressed_size(reader, size),
         None => zip::read::read_zipfile_from_stream(reader),
     };
-    match result {
-        Ok(Some(file)) => Ok(Some(file)),
-        Ok(None) => {
-            *finished = true;
-            Ok(None)
-        }
-        Err(e) => {
-            *poisoned = true;
-            Err(ZipError::from_zip_error(e))
-        }
-    }
+    finish_stream_read_result(result, finished, poisoned)
 }
 
 /// A streaming zip reader that reads from an in-memory buffer without seeking.
 #[derive(Default)]
 pub struct BufferedZipStreamReader {
-    reader: Option<Box<Cursor<Vec<u8>>>>,
+    reader: Option<Box<BufferedReader>>,
     finished: bool,
-    /// Set once a `read_next_file*` call has failed; see `read_next_file_impl`.
-    poisoned: bool,
+    /// Set once a `read_next_file*` call has failed; shared with
+    /// `BufferedReader` so dropping a rejected `ZipFile` does not drain bytes.
+    poisoned: Arc<AtomicBool>,
 }
 
 impl Debug for BufferedZipStreamReader {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BufferedZipStreamReader")
-            .field("reader", &if self.reader.is_some() { "Some(Cursor<Vec<u8>>)" } else { "None" })
+            .field("reader", &if self.reader.is_some() { "Some(BufferedReader)" } else { "None" })
             .field("finished", &self.finished)
-            .field("poisoned", &self.poisoned)
+            .field("poisoned", &self.poisoned.load(Ordering::Acquire))
             .finish()
     }
 }
@@ -837,10 +934,14 @@ impl BufferedZipStreamReader {
 
     /// Creates a new `BufferedZipStreamReader` from data.
     pub fn new_from_data(data: &[u8]) -> Result<Self, ZipError> {
+        let poisoned = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            reader: Some(Box::new(Cursor::new(data.to_vec()))),
+            reader: Some(Box::new(BufferedReader::new_with_poison(
+                Cursor::new(data.to_vec()),
+                Arc::clone(&poisoned),
+            ))),
             finished: false,
-            poisoned: false,
+            poisoned,
         })
     }
 
@@ -865,7 +966,7 @@ impl BufferedZipStreamReader {
     /// After any failed `read_next_file*` call, every later call returns a
     /// `FailedPrecondition` error (see `read_next_file_impl`).
     pub fn read_next_file(&mut self) -> Result<BufferedZipFile<'_>, ZipError> {
-        Ok(read_next_file_impl(&mut self.reader, &mut self.finished, &mut self.poisoned, None)?
+        Ok(read_next_file_impl(&mut self.reader, &mut self.finished, &self.poisoned, None)?
             .map(BufferedZipFile::new)
             .unwrap_or_default())
     }
@@ -882,7 +983,7 @@ impl BufferedZipStreamReader {
         Ok(read_next_file_impl(
             &mut self.reader,
             &mut self.finished,
-            &mut self.poisoned,
+            &self.poisoned,
             Some(compressed_size),
         )?
         .map(BufferedZipFile::new)
@@ -895,8 +996,9 @@ impl BufferedZipStreamReader {
 pub struct FsZipStreamReader {
     reader: Option<Box<FsReader>>,
     finished: bool,
-    /// Set once a `read_next_file*` call has failed; see `read_next_file_impl`.
-    poisoned: bool,
+    /// Set once a `read_next_file*` call has failed; shared with `FsReader` so
+    /// dropping a rejected `ZipFile` does not drain the file or pipe.
+    poisoned: Arc<AtomicBool>,
 }
 
 impl Debug for FsZipStreamReader {
@@ -904,7 +1006,7 @@ impl Debug for FsZipStreamReader {
         f.debug_struct("FsZipStreamReader")
             .field("reader", &if self.reader.is_some() { "Some(FsReader)" } else { "None" })
             .field("finished", &self.finished)
-            .field("poisoned", &self.poisoned)
+            .field("poisoned", &self.poisoned.load(Ordering::Acquire))
             .finish()
     }
 }
@@ -925,10 +1027,14 @@ impl FsZipStreamReader {
         let path_str = ZipError::validate_non_empty_utf8_path(path, "Failed to open zip stream")?;
         let file = File::open(path_str)
             .map_err(|e| ZipError::from_io_error(e).with_context("Failed to open zip stream"))?;
+        let poisoned = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            reader: Some(Box::new(FsReader::uncloneable(file))),
+            reader: Some(Box::new(FsReader::new_with_poison(
+                CloneableFile::new_uncloneable(file),
+                Arc::clone(&poisoned),
+            ))),
             finished: false,
-            poisoned: false,
+            poisoned,
         })
     }
 
@@ -953,7 +1059,7 @@ impl FsZipStreamReader {
     /// After any failed `read_next_file*` call, every later call returns a
     /// `FailedPrecondition` error (see `read_next_file_impl`).
     pub fn read_next_file(&mut self) -> Result<FsZipFile<'_>, ZipError> {
-        Ok(read_next_file_impl(&mut self.reader, &mut self.finished, &mut self.poisoned, None)?
+        Ok(read_next_file_impl(&mut self.reader, &mut self.finished, &self.poisoned, None)?
             .map(FsZipFile::new)
             .unwrap_or_default())
     }
@@ -970,7 +1076,7 @@ impl FsZipStreamReader {
         Ok(read_next_file_impl(
             &mut self.reader,
             &mut self.finished,
-            &mut self.poisoned,
+            &self.poisoned,
             Some(compressed_size),
         )?
         .map(FsZipFile::new)
@@ -981,10 +1087,12 @@ impl FsZipStreamReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BufferedZipWriter, CompressionMethod, ZipErrorCode, ZipWriterFileOptions};
+    use crate::{BufferedZipWriter, ZipErrorCode, ZipWriterFileOptions};
     use googletest::prelude::*;
     use std::collections::HashMap;
     use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
     use std::sync::LazyLock;
 
     fn create_test_zip() -> Vec<u8> {
@@ -1606,12 +1714,10 @@ mod tests {
         expect_eq!(code, Some(ZipErrorCode::InvalidArgument));
     }
 
-    /// Builds a two-entry stored archive whose entry 0 is flagged as encrypted
-    /// (general purpose bit 0) in its local header, and whose entry 0 payload
-    /// is itself a complete local file entry ("smuggled.txt"). zip-rs rejects
-    /// entry 0 only after consuming its local header, so a reader that kept
-    /// going would parse the smuggled entry as if it were a top-level one.
-    fn create_zip_with_rejected_first_entry() -> Vec<u8> {
+    /// Builds a two-entry stored archive whose entry 0 payload is itself a
+    /// complete local file entry ("smuggled.txt"), followed by entry 1
+    /// ("second.txt"). Returns the archive bytes and entry 0's payload length.
+    fn create_zip_with_smuggled_first_entry() -> (Vec<u8>, u64) {
         let options = ZipWriterFileOptions::new().compression_method(CompressionMethod::Stored);
 
         let mut inner = BufferedZipWriter::new_from_data(&[], false).unwrap();
@@ -1622,14 +1728,24 @@ mod tests {
         let smuggled_entry = &inner[..cd_pos];
         assert!(smuggled_entry.starts_with(b"PK\x03\x04"));
 
-        let mut outer = BufferedZipWriter::new_from_data(&[], false).unwrap();
-        outer.start_file(b"first.bin", options).unwrap();
-        outer.write_data(smuggled_entry).unwrap();
-        outer.start_file(b"second.txt", options).unwrap();
-        outer.write_data(b"second").unwrap();
-        let mut outer = outer.finish().unwrap();
+        let mut outer = BufferedZipWriter::new_from_data(&[], false).expect("create outer writer");
+        outer.start_file(b"first.bin", options).expect("start entry 0");
+        outer.write_data(smuggled_entry).expect("write entry 0 payload");
+        outer.start_file(b"second.txt", options).expect("start entry 1");
+        outer.write_data(b"second").expect("write entry 1 payload");
+        let outer = outer.finish().expect("finish outer archive");
+        assert_eq!(&outer[..4], b"PK\x03\x04", "expected local file header at start of archive");
+        (outer, smuggled_entry.len() as u64)
+    }
+
+    /// Builds a two-entry stored archive whose entry 0 is flagged as encrypted
+    /// (general purpose bit 0) in its local header, and whose entry 0 payload
+    /// is itself a complete local file entry ("smuggled.txt"). zip-rs rejects
+    /// entry 0 only after consuming its local header, so a reader that kept
+    /// going would parse the smuggled entry as if it were a top-level one.
+    fn create_zip_with_rejected_first_entry() -> Vec<u8> {
+        let (mut outer, _) = create_zip_with_smuggled_first_entry();
         // Local header general purpose flags are at offset 6..8.
-        assert_eq!(&outer[..4], b"PK\x03\x04");
         outer[6] = 0x01;
         outer[7] = 0x00;
         outer
@@ -1750,6 +1866,615 @@ mod tests {
         expect_eq!(
             corrupt_archive.get_file_by_index_raw(0).err().map(|e| e.code),
             Some(ZipErrorCode::InvalidArgument)
+        );
+    }
+
+    /// Supported ZIP compression method IDs (APPNOTE.TXT 4.4.5):
+    /// Stored (0), Deflated (8), Bzip2 (12), Lzma (14), and Xz (95).
+    const SUPPORTED_COMPRESSION_METHOD_IDS: &[(u16, &str)] =
+        &[(0, "Stored"), (8, "Deflated"), (12, "Bzip2"), (14, "Lzma"), (95, "Xz")];
+
+    /// Representative unsupported ZIP compression method IDs (APPNOTE.TXT 4.4.5):
+    /// Deflate64 (9), Zstd (93), PPMd (98), AES (99), and unknown (222).
+    const UNSUPPORTED_COMPRESSION_METHOD_IDS: &[(u16, &str)] =
+        &[(9, "Deflate64"), (93, "Zstd"), (98, "Ppmd"), (99, "Aes"), (222, "Unknown")];
+
+    /// RAII temporary zip file under non-empty `TEST_TMPDIR` (falling back to
+    /// `std::env::temp_dir()` for standalone OSS `cargo test` runs).
+    struct TempZipFile {
+        path: PathBuf,
+    }
+
+    impl TempZipFile {
+        fn new(name: &str, data: &[u8]) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::var_os("TEST_TMPDIR")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("{name}_{}_{seq}.zip", std::process::id()));
+            std::fs::write(&path, data).expect("write temporary zip fixture");
+            Self { path }
+        }
+
+        fn path_bytes(&self) -> &[u8] {
+            self.path.to_str().expect("temporary path must be UTF-8").as_bytes()
+        }
+    }
+
+    impl Drop for TempZipFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Patches the compression method of entry 0 in both the local file header
+    /// (offset 8..10) and the first central directory header (offset +10..+12).
+    fn patch_entry0_compression_method(data: &mut [u8], method_id: u16) {
+        assert_eq!(&data[..4], b"PK\x03\x04", "expected local file header at start of archive");
+        let cd_pos = data
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("expected central directory header");
+        let method_bytes = method_id.to_le_bytes();
+        data[8..10].copy_from_slice(&method_bytes);
+        data[cd_pos + 10..cd_pos + 12].copy_from_slice(&method_bytes);
+    }
+
+    /// Builds a two-entry archive whose entry 0 uses `method_id` while entry 1
+    /// ("second.txt", Stored) remains intact.
+    fn create_zip_with_entry_compression_method(method_id: u16) -> Vec<u8> {
+        let mut data = create_test_zip();
+        patch_entry0_compression_method(&mut data, method_id);
+        data
+    }
+
+    /// Builds a two-entry archive whose entry 0 carries `method_id` and whose
+    /// payload is a complete local file entry ("smuggled.txt"). When
+    /// `use_data_descriptor` is true, entry 0's local header sets general
+    /// purpose bit 3 and zeroes its local CRC/sizes so only
+    /// `read_next_file_with_compressed_size` can supply the compressed length.
+    fn create_zip_with_unsupported_method_and_smuggled_payload(
+        method_id: u16,
+        use_data_descriptor: bool,
+    ) -> (Vec<u8>, u64) {
+        let (mut outer, smuggled_len) = create_zip_with_smuggled_first_entry();
+        patch_entry0_compression_method(&mut outer, method_id);
+        if use_data_descriptor {
+            // Set general purpose bit 3 (data descriptor) and zero local CRC +
+            // compressed/uncompressed sizes (offsets 14..26).
+            outer[6] |= 0x08;
+            outer[14..26].fill(0);
+        }
+        (outer, smuggled_len)
+    }
+
+    struct RawEntrySnapshot {
+        is_none: bool,
+        method: CompressionMethod,
+        data: Vec<u8>,
+    }
+
+    trait TestArchive {
+        fn open_entry_err(&mut self, index: usize) -> Option<ZipError>;
+        fn read_raw_entry(&mut self, index: usize) -> Result<RawEntrySnapshot, ZipError>;
+        fn read_entry_data(&mut self, index: usize) -> Result<Vec<u8>, ZipError>;
+    }
+
+    impl TestArchive for BufferedZipArchive {
+        fn open_entry_err(&mut self, index: usize) -> Option<ZipError> {
+            self.get_file_by_index(index).err()
+        }
+
+        fn read_raw_entry(&mut self, index: usize) -> Result<RawEntrySnapshot, ZipError> {
+            let mut raw = self.get_file_by_index_raw(index)?;
+            Ok(RawEntrySnapshot {
+                is_none: raw.is_none(),
+                method: raw.get_compression_method(),
+                data: raw.get_file_data()?,
+            })
+        }
+
+        fn read_entry_data(&mut self, index: usize) -> Result<Vec<u8>, ZipError> {
+            self.get_file_by_index(index)?.get_file_data()
+        }
+    }
+
+    impl TestArchive for FsZipArchive {
+        fn open_entry_err(&mut self, index: usize) -> Option<ZipError> {
+            self.get_file_by_index(index).err()
+        }
+
+        fn read_raw_entry(&mut self, index: usize) -> Result<RawEntrySnapshot, ZipError> {
+            let mut raw = self.get_file_by_index_raw(index)?;
+            Ok(RawEntrySnapshot {
+                is_none: raw.is_none(),
+                method: raw.get_compression_method(),
+                data: raw.get_file_data()?,
+            })
+        }
+
+        fn read_entry_data(&mut self, index: usize) -> Result<Vec<u8>, ZipError> {
+            self.get_file_by_index(index)?.get_file_data()
+        }
+    }
+
+    impl TestArchive for CallbackZipArchive {
+        fn open_entry_err(&mut self, index: usize) -> Option<ZipError> {
+            self.get_file_by_index(index).err()
+        }
+
+        fn read_raw_entry(&mut self, index: usize) -> Result<RawEntrySnapshot, ZipError> {
+            let mut raw = self.get_file_by_index_raw(index)?;
+            Ok(RawEntrySnapshot {
+                is_none: raw.is_none(),
+                method: raw.get_compression_method(),
+                data: raw.get_file_data()?,
+            })
+        }
+
+        fn read_entry_data(&mut self, index: usize) -> Result<Vec<u8>, ZipError> {
+            self.get_file_by_index(index)?.get_file_data()
+        }
+    }
+
+    fn check_archive_rejects_unsupported_unless_raw<A: TestArchive>(
+        with_archive: impl Fn(Vec<u8>, &mut dyn FnMut(&mut A)),
+    ) {
+        for &(method_id, name) in UNSUPPORTED_COMPRESSION_METHOD_IDS {
+            let zip_data = create_zip_with_entry_compression_method(method_id);
+            with_archive(zip_data, &mut |archive| {
+                let err = archive.open_entry_err(0);
+                expect_eq!(
+                    err.as_ref().map(|e| e.code),
+                    Some(ZipErrorCode::Unimplemented),
+                    "method {method_id} ({name})"
+                );
+                expect_false!(
+                    err.as_ref().is_some_and(ZipError::is_reader_callback_failure),
+                    "method {method_id} ({name})"
+                );
+
+                match archive.read_raw_entry(0) {
+                    Ok(raw) => {
+                        expect_false!(raw.is_none, "method {method_id} ({name})");
+                        expect_eq!(
+                            raw.method,
+                            CompressionMethod::Unsupported,
+                            "method {method_id} ({name})"
+                        );
+                        expect_eq!(
+                            raw.data.as_slice(),
+                            b"Hello, world!",
+                            "method {method_id} ({name})"
+                        );
+                    }
+                    Err(e) => expect_true!(
+                        false,
+                        "method {method_id} ({name}): raw read unexpectedly failed: {e:?}"
+                    ),
+                }
+
+                // Rejecting entry 0 must not break reading subsequent valid entries.
+                let second = archive.read_entry_data(1);
+                expect_eq!(
+                    second.as_deref().ok(),
+                    Some(b"Second file content".as_slice()),
+                    "method {method_id} ({name}): got {second:?}"
+                );
+            });
+        }
+    }
+
+    trait TestStreamReader {
+        fn read_next_err(&mut self) -> Option<ZipError>;
+        fn read_next_with_size_err(&mut self, compressed_size: u64) -> Option<ZipError>;
+        fn stream_position(&mut self) -> std::io::Result<u64>;
+        fn is_finished(&self) -> bool;
+        fn is_none(&self) -> bool;
+    }
+
+    impl TestStreamReader for BufferedZipStreamReader {
+        fn read_next_err(&mut self) -> Option<ZipError> {
+            self.read_next_file().err()
+        }
+
+        fn read_next_with_size_err(&mut self, compressed_size: u64) -> Option<ZipError> {
+            self.read_next_file_with_compressed_size(compressed_size).err()
+        }
+
+        fn stream_position(&mut self) -> std::io::Result<u64> {
+            self.reader.as_deref_mut().expect("open buffered stream reader").stream_position()
+        }
+
+        fn is_finished(&self) -> bool {
+            BufferedZipStreamReader::is_finished(self)
+        }
+
+        fn is_none(&self) -> bool {
+            BufferedZipStreamReader::is_none(self)
+        }
+    }
+
+    impl TestStreamReader for FsZipStreamReader {
+        fn read_next_err(&mut self) -> Option<ZipError> {
+            self.read_next_file().err()
+        }
+
+        fn read_next_with_size_err(&mut self, compressed_size: u64) -> Option<ZipError> {
+            self.read_next_file_with_compressed_size(compressed_size).err()
+        }
+
+        fn stream_position(&mut self) -> std::io::Result<u64> {
+            self.reader.as_deref_mut().expect("open fs stream reader").stream_position()
+        }
+
+        fn is_finished(&self) -> bool {
+            FsZipStreamReader::is_finished(self)
+        }
+
+        fn is_none(&self) -> bool {
+            FsZipStreamReader::is_none(self)
+        }
+    }
+
+    /// Returns the byte offset of entry 0's payload (immediately after its
+    /// local file header).
+    fn entry0_data_start(zip_data: &[u8]) -> u64 {
+        let mut archive = WrappedZipArchive::new(Cursor::new(zip_data.to_vec()))
+            .expect("open archive to locate entry data offset");
+        archive
+            .by_index_raw(0)
+            .expect("open raw entry")
+            .data_start()
+            .expect("entry 0 should have known data_start")
+    }
+
+    fn check_stream_rejects_unsupported_and_poisons<R: TestStreamReader>(
+        use_data_descriptor: bool,
+        with_reader: impl Fn(&[u8], &mut dyn FnMut(&mut R)),
+    ) {
+        for &(method_id, name) in UNSUPPORTED_COMPRESSION_METHOD_IDS {
+            let (zip_data, smuggled_len) = create_zip_with_unsupported_method_and_smuggled_payload(
+                method_id,
+                use_data_descriptor,
+            );
+            let expected_pos_after_header = entry0_data_start(&zip_data);
+            with_reader(&zip_data, &mut |reader| {
+                let first_err = if use_data_descriptor {
+                    reader.read_next_with_size_err(smuggled_len)
+                } else {
+                    reader.read_next_err()
+                };
+                expect_eq!(
+                    first_err.as_ref().map(|e| e.code),
+                    Some(ZipErrorCode::Unimplemented),
+                    "method {method_id} ({name}): got {first_err:?}"
+                );
+                // Rejecting the entry must poison the stream without draining
+                // entry 0's payload bytes.
+                let pos_after_error = reader.stream_position();
+                expect_eq!(
+                    pos_after_error.as_ref().ok().copied(),
+                    Some(expected_pos_after_header),
+                    "method {method_id} ({name}): got {pos_after_error:?}"
+                );
+                expect_false!(reader.is_finished(), "method {method_id} ({name})");
+                expect_false!(reader.is_none(), "method {method_id} ({name})");
+
+                // Reader must be poisoned so subsequent calls fail with
+                // FailedPrecondition instead of parsing "smuggled.txt".
+                let second_err = reader.read_next_err();
+                expect_eq!(
+                    second_err.as_ref().map(|e| e.code),
+                    Some(ZipErrorCode::FailedPrecondition),
+                    "method {method_id} ({name}): got {second_err:?}"
+                );
+                let second_msg = second_err
+                    .as_ref()
+                    .map(|e| String::from_utf8_lossy(e.message.as_slice()).into_owned())
+                    .unwrap_or_default();
+                expect_true!(
+                    second_msg.contains("unusable after an earlier read error"),
+                    "method {method_id} ({name}): unexpected message {second_msg:?}"
+                );
+
+                let third_err = reader.read_next_with_size_err(smuggled_len);
+                expect_eq!(
+                    third_err.as_ref().map(|e| e.code),
+                    Some(ZipErrorCode::FailedPrecondition),
+                    "method {method_id} ({name}): got {third_err:?}"
+                );
+                expect_false!(reader.is_finished(), "method {method_id} ({name})");
+                expect_false!(reader.is_none(), "method {method_id} ({name})");
+            });
+        }
+    }
+
+    fn create_large_stored_zip() -> Vec<u8> {
+        let mut writer = BufferedZipWriter::new_from_data(&[], false).expect("create writer");
+        let options = ZipWriterFileOptions::new().compression_method(CompressionMethod::Stored);
+        let payload = vec![b'x'; 16 * 1024];
+        writer.start_file(b"large.bin", options).expect("start entry");
+        writer.write_data(&payload).expect("write payload");
+        writer.finish().expect("finish archive")
+    }
+
+    #[gtest]
+    fn test_ensure_supported_compression_accepts_supported_methods() {
+        for &(method_id, name) in SUPPORTED_COMPRESSION_METHOD_IDS {
+            let zip_data = create_zip_with_entry_compression_method(method_id);
+            let mut archive =
+                WrappedZipArchive::new(Cursor::new(zip_data)).expect("open wrapped zip archive");
+            // Use `by_index_raw` so all allowlisted methods (including
+            // decode-only LZMA) can be validated uniformly against
+            // `ensure_supported_compression`.
+            let file = archive.by_index_raw(0).expect("open raw entry");
+
+            let result = ensure_supported_compression(&file);
+
+            expect_true!(
+                result.is_ok(),
+                "expected supported method {method_id} ({name}) to succeed, got {result:?}"
+            );
+        }
+    }
+
+    #[gtest]
+    fn test_ensure_supported_compression_rejects_unsupported_methods() {
+        for &(method_id, name) in UNSUPPORTED_COMPRESSION_METHOD_IDS {
+            let zip_data = create_zip_with_entry_compression_method(method_id);
+            let mut archive =
+                WrappedZipArchive::new(Cursor::new(zip_data)).expect("open wrapped zip archive");
+            // On zip 9.0.4, `by_index` fails inside zip-rs before reaching
+            // `ensure_supported_compression`. Opening with `by_index_raw`
+            // directly exercises `ensure_supported_compression`'s error branch
+            // on both zip 9.0.4 and zip >= 9.2.0.
+            let file = archive.by_index_raw(0).expect("open raw entry");
+
+            let err = ensure_supported_compression(&file).err();
+
+            expect_eq!(
+                err.as_ref().map(|e| e.code),
+                Some(ZipErrorCode::Unimplemented),
+                "method {method_id} ({name})"
+            );
+            expect_false!(
+                err.as_ref().is_some_and(ZipError::is_reader_callback_failure),
+                "method {method_id} ({name})"
+            );
+            let message = err
+                .as_ref()
+                .map(|e| String::from_utf8_lossy(e.message.as_slice()).into_owned())
+                .unwrap_or_default();
+            expect_true!(
+                message.contains("Unsupported compression method:"),
+                "method {method_id} ({name}): unexpected message {message:?}"
+            );
+        }
+    }
+
+    #[gtest]
+    fn test_finish_stream_read_result_rejects_unsupported_and_poisons() {
+        for &(method_id, name) in UNSUPPORTED_COMPRESSION_METHOD_IDS {
+            let zip_data = create_zip_with_entry_compression_method(method_id);
+            let mut archive =
+                WrappedZipArchive::new(Cursor::new(zip_data)).expect("open wrapped zip archive");
+            // Directly exercises the `Ok(Some(file))` rejection + poisoning
+            // path even on zip 9.0.4, where `read_zipfile_from_stream` returns
+            // `Err` before reaching `finish_stream_read_result`'s `Ok(Some)`.
+            let file = archive.by_index_raw(0).expect("open raw entry");
+            let mut finished = false;
+            let poisoned = AtomicBool::new(false);
+
+            let err = finish_stream_read_result(Ok(Some(file)), &mut finished, &poisoned).err();
+
+            expect_eq!(
+                err.as_ref().map(|e| e.code),
+                Some(ZipErrorCode::Unimplemented),
+                "method {method_id} ({name})"
+            );
+            expect_true!(poisoned.load(Ordering::Acquire), "method {method_id} ({name})");
+            expect_false!(finished, "method {method_id} ({name})");
+        }
+    }
+
+    #[gtest]
+    fn test_buffered_stream_reader_poisoned_drop_skips_drain() {
+        let zip_data = create_large_stored_zip();
+        let expected_pos = entry0_data_start(&zip_data);
+        let mut stream =
+            BufferedZipStreamReader::new_from_data(&zip_data).expect("open buffered stream");
+        let poisoned = Arc::clone(&stream.poisoned);
+        match stream.read_next_file() {
+            Ok(entry) => {
+                expect_false!(entry.is_none(), "expected streaming entry 0");
+                poisoned.store(true, Ordering::Release);
+                drop(entry);
+            }
+            Err(e) => expect_true!(false, "open streaming entry failed: {e:?}"),
+        }
+        let pos = stream.stream_position();
+        expect_eq!(pos.as_ref().ok().copied(), Some(expected_pos), "got {pos:?}");
+    }
+
+    #[gtest]
+    fn test_fs_stream_reader_poisoned_drop_skips_drain() {
+        let zip_data = create_large_stored_zip();
+        let expected_pos = entry0_data_start(&zip_data);
+        let temp = TempZipFile::new("poisoned_drop_drain", &zip_data);
+        let mut stream =
+            FsZipStreamReader::new_from_path(temp.path_bytes()).expect("open fs stream");
+        let poisoned = Arc::clone(&stream.poisoned);
+        match stream.read_next_file() {
+            Ok(entry) => {
+                expect_false!(entry.is_none(), "expected streaming entry 0");
+                poisoned.store(true, Ordering::Release);
+                drop(entry);
+            }
+            Err(e) => expect_true!(false, "open streaming entry failed: {e:?}"),
+        }
+        let pos = stream.stream_position();
+        expect_eq!(pos.as_ref().ok().copied(), Some(expected_pos), "got {pos:?}");
+    }
+
+    #[gtest]
+    fn test_buffered_archive_rejects_unsupported_compression_methods_unless_raw() {
+        check_archive_rejects_unsupported_unless_raw(|zip_data, check| {
+            let mut archive =
+                BufferedZipArchive::new_from_data(&zip_data).expect("open buffered archive");
+            check(&mut archive);
+        });
+    }
+
+    #[gtest]
+    fn test_fs_archive_rejects_unsupported_compression_methods_unless_raw() {
+        check_archive_rejects_unsupported_unless_raw(|zip_data, check| {
+            let temp = TempZipFile::new("fs_archive_unsupported", &zip_data);
+            let mut archive =
+                FsZipArchive::new_from_path(temp.path_bytes()).expect("open fs archive");
+            check(&mut archive);
+        });
+    }
+
+    #[gtest]
+    fn test_callback_archive_rejects_unsupported_compression_methods_unless_raw() {
+        check_archive_rejects_unsupported_unless_raw(|zip_data, check| {
+            let mut archive = CallbackZipArchive::new_from_callbacks(
+                bytes_read_at,
+                bytes_size,
+                bytes_release,
+                bytes_context(zip_data),
+            )
+            .expect("open callback archive");
+            check(&mut archive);
+        });
+    }
+
+    #[gtest]
+    fn test_buffered_stream_reader_rejects_unsupported_compression_and_poisons() {
+        check_stream_rejects_unsupported_and_poisons(
+            /* use_data_descriptor= */ false,
+            |zip_data, check| {
+                let mut reader = BufferedZipStreamReader::new_from_data(zip_data)
+                    .expect("open buffered stream reader");
+                check(&mut reader);
+            },
+        );
+    }
+
+    #[gtest]
+    fn test_buffered_stream_reader_with_compressed_size_rejects_unsupported_and_poisons() {
+        check_stream_rejects_unsupported_and_poisons(
+            /* use_data_descriptor= */ true,
+            |zip_data, check| {
+                let mut reader = BufferedZipStreamReader::new_from_data(zip_data)
+                    .expect("open buffered stream reader");
+                check(&mut reader);
+            },
+        );
+    }
+
+    #[gtest]
+    fn test_fs_stream_reader_rejects_unsupported_compression_and_poisons() {
+        check_stream_rejects_unsupported_and_poisons(
+            /* use_data_descriptor= */ false,
+            |zip_data, check| {
+                let temp = TempZipFile::new("fs_stream_unsupported", zip_data);
+                let mut reader = FsZipStreamReader::new_from_path(temp.path_bytes())
+                    .expect("open fs stream reader");
+                check(&mut reader);
+            },
+        );
+    }
+
+    #[gtest]
+    fn test_fs_stream_reader_with_compressed_size_rejects_unsupported_and_poisons() {
+        check_stream_rejects_unsupported_and_poisons(
+            /* use_data_descriptor= */ true,
+            |zip_data, check| {
+                let temp = TempZipFile::new("fs_stream_dd_unsupported", zip_data);
+                let mut reader = FsZipStreamReader::new_from_path(temp.path_bytes())
+                    .expect("open fs stream reader");
+                check(&mut reader);
+            },
+        );
+    }
+
+    const ZSTD_METHOD_ID: u16 = 93;
+
+    #[gtest]
+    fn test_encrypted_entry_takes_precedence_over_unsupported_compression() {
+        let mut encrypted = create_zip_with_entry_compression_method(ZSTD_METHOD_ID);
+        let cd_pos = encrypted
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("expected central directory header");
+        encrypted[6] |= 0x01;
+        encrypted[cd_pos + 8] |= 0x01;
+
+        let mut archive =
+            BufferedZipArchive::new_from_data(&encrypted).expect("open encrypted archive");
+        let archive_err = archive.get_file_by_index(0).err();
+        expect_eq!(
+            archive_err.as_ref().map(|e| e.code),
+            Some(ZipErrorCode::FailedPrecondition),
+            "archive got {archive_err:?}"
+        );
+
+        let mut stream =
+            BufferedZipStreamReader::new_from_data(&encrypted).expect("open encrypted stream");
+        let stream_err = stream.read_next_file().err();
+        expect_eq!(
+            stream_err.as_ref().map(|e| e.code),
+            Some(ZipErrorCode::FailedPrecondition),
+            "stream got {stream_err:?}"
+        );
+    }
+
+    #[gtest]
+    fn test_corrupt_local_header_takes_precedence_over_unsupported_compression() {
+        let mut corrupt = create_zip_with_entry_compression_method(ZSTD_METHOD_ID);
+        corrupt[..4].copy_from_slice(b"XXXX");
+        let mut archive =
+            BufferedZipArchive::new_from_data(&corrupt).expect("open corrupt archive");
+        let err = archive.get_file_by_index(0).err();
+        expect_eq!(
+            err.as_ref().map(|e| e.code),
+            Some(ZipErrorCode::InvalidArgument),
+            "got {err:?}"
+        );
+    }
+
+    #[gtest]
+    fn test_callback_read_failure_takes_precedence_over_unsupported_compression() {
+        let zip_data = create_zip_with_entry_compression_method(ZSTD_METHOD_ID);
+        let token = bytes_context(zip_data);
+        let mut archive =
+            CallbackZipArchive::new_from_callbacks(bytes_read_at, bytes_size, bytes_release, token)
+                .expect("open callback archive");
+        fail_next_read(token);
+        let err = archive.get_file_by_index(0).err();
+        expect_true!(
+            err.as_ref().is_some_and(ZipError::is_reader_callback_failure),
+            "expected reader callback failure, got {err:?}"
+        );
+    }
+
+    #[gtest]
+    fn test_missing_data_descriptor_size_takes_precedence_over_unsupported_compression() {
+        let (dd_zip, _) = create_zip_with_unsupported_method_and_smuggled_payload(
+            ZSTD_METHOD_ID,
+            /* use_data_descriptor= */ true,
+        );
+        let mut stream =
+            BufferedZipStreamReader::new_from_data(&dd_zip).expect("open data-desc stream");
+        let err = stream.read_next_file().err();
+        expect_eq!(
+            err.as_ref().map(|e| e.code),
+            Some(ZipErrorCode::FailedPrecondition),
+            "got {err:?}"
         );
     }
 }
