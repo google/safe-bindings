@@ -7,9 +7,10 @@
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/str_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/str_ref.h"
+#include "support/rs/vec.h"
 #include "crubit/regex_cpp_bindings.h"
 
 using testing::Eq;
@@ -18,33 +19,31 @@ using testing::Optional;
 namespace regex_cpp_bindings {
 namespace {
 
-rs_std::SliceRef<const std::uint8_t> AsSlice(absl::string_view s) {
-  return rs_std::SliceRef<const std::uint8_t>(absl::Span<const std::uint8_t>(
+rs::SliceRef<const std::uint8_t> AsSlice(absl::string_view s) {
+  return rs::SliceRef<const std::uint8_t>(absl::Span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
 }
 
-absl::string_view AsStringView(rs_std::StrRef s) {
-  return absl::string_view(s);
-}
+absl::string_view AsStringView(rs::StrRef s) { return absl::string_view(s); }
 
-absl::string_view AsStringView(rs_std::SliceRef<const std::uint8_t> s) {
+absl::string_view AsStringView(rs::SliceRef<const std::uint8_t> s) {
   if (s.data() == nullptr) return {};
   return absl::string_view(reinterpret_cast<const char*>(s.data()), s.size());
 }
 
-absl::string_view AsStringView(const rs_std::Vec<uint8_t>& v) {
+absl::string_view AsStringView(const rs::Vec<uint8_t>& v) {
   if (v.data() == nullptr) return {};
   return absl::string_view(reinterpret_cast<const char*>(v.data()), v.size());
 }
 
 std::optional<absl::string_view> AsStringView(
-    std::optional<rs_std::SliceRef<const std::uint8_t>> opt) {
+    std::optional<rs::SliceRef<const std::uint8_t>> opt) {
   if (!opt.has_value()) return std::nullopt;
   return AsStringView(*opt);
 }
 
 std::optional<std::optional<absl::string_view>> AsStringView(
-    std::optional<std::optional<rs_std::SliceRef<const std::uint8_t>>> opt) {
+    std::optional<std::optional<rs::SliceRef<const std::uint8_t>>> opt) {
   if (!opt.has_value()) return std::nullopt;
   if (!opt->has_value()) return std::optional<absl::string_view>(std::nullopt);
   return std::optional<absl::string_view>(AsStringView(**opt));
@@ -260,9 +259,9 @@ TEST(RegexWrapperBindingTest, RegexBuilder) {
 }
 
 TEST(RegexWrapperBindingTest, RegexSet) {
-  std::vector<rs_std::SliceRef<const std::uint8_t>> patterns = {
+  std::vector<rs::SliceRef<const std::uint8_t>> patterns = {
       AsSlice("a"), AsSlice("b"), AsSlice("c")};
-  rs_std::Result<RegexSet, rs_std::Vec<std::uint8_t>> set_result =
+  rs::Result<RegexSet, rs::Vec<std::uint8_t>> set_result =
       RegexSet::new_(patterns);
   ASSERT_TRUE(set_result.has_value());
   RegexSet set = std::move(set_result).value();
@@ -279,11 +278,11 @@ TEST(RegexWrapperBindingTest, RegexSet) {
 }
 
 TEST(RegexWrapperBindingTest, RegexSetBuilder) {
-  std::vector<rs_std::SliceRef<const std::uint8_t>> patterns = {AsSlice("a"),
-                                                                AsSlice("b")};
+  std::vector<rs::SliceRef<const std::uint8_t>> patterns = {AsSlice("a"),
+                                                            AsSlice("b")};
   auto builder = RegexSetBuilder::new_(patterns);
   builder.case_insensitive(true);
-  rs_std::Result<RegexSet, rs_std::Vec<std::uint8_t>> set_result =
+  rs::Result<RegexSet, rs::Vec<std::uint8_t>> set_result =
       std::move(builder).build();
   RegexSet set = std::move(set_result).value();
   EXPECT_TRUE(set.is_match(AsSlice("A")));
@@ -307,21 +306,21 @@ TEST(RegexWrapperBindingTest, RegexBuilderLineTerminator) {
 }
 
 TEST(RegexWrapperBindingTest, RegexSetBuilderLineTerminator) {
-  std::vector<rs_std::SliceRef<const std::uint8_t>> patterns = {AsSlice(".")};
+  std::vector<rs::SliceRef<const std::uint8_t>> patterns = {AsSlice(".")};
   auto builder = RegexSetBuilder::new_(patterns);
   builder.line_terminator('z');
-  rs_std::Result<RegexSet, rs_std::Vec<std::uint8_t>> set_result =
+  rs::Result<RegexSet, rs::Vec<std::uint8_t>> set_result =
       std::move(builder).build();
   RegexSet set = std::move(set_result).value();
   EXPECT_TRUE(set.is_match(AsSlice("\n")));
   EXPECT_FALSE(set.is_match(AsSlice("z")));
 
-  std::vector<rs_std::SliceRef<const std::uint8_t>> multiline_patterns = {
+  std::vector<rs::SliceRef<const std::uint8_t>> multiline_patterns = {
       AsSlice("^abc$")};
   auto builder_multiline = RegexSetBuilder::new_(multiline_patterns);
   builder_multiline.multi_line(true);
   builder_multiline.line_terminator('z');
-  rs_std::Result<RegexSet, rs_std::Vec<std::uint8_t>> set_multiline_result =
+  rs::Result<RegexSet, rs::Vec<std::uint8_t>> set_multiline_result =
       std::move(builder_multiline).build();
   RegexSet set_multiline = std::move(set_multiline_result).value();
   EXPECT_TRUE(set_multiline.is_match(AsSlice("zabc")));

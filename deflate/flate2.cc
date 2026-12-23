@@ -10,9 +10,9 @@
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/unit.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/unit.h"
+#include "support/rs/vec.h"
 #include "crubit_helpers/string_conversions.h"
 #include "crubit/rust.h"
 
@@ -89,7 +89,7 @@ std::optional<GzHeader> GzDecoderImpl<RustDecoder>::header() const {
 
 template <typename RustDecoder>
 absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::read_to_end() {
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
       decoder_.read_to_end();
   if (!result_vec_u8.has_value()) {
     // Potential errors from flate2 crate
@@ -107,7 +107,7 @@ absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::read_to_end() {
 template <typename RustDecoder>
 absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::read_to_end(
     size_t max_size) {
-  rs_std::Result<rs::Vec<uint8_t>, rust::read::BoundedReadError>
+  rs::Result<rs::Vec<uint8_t>, rust::read::BoundedReadError>
       result_vec_u8 = decoder_.read_to_end_bounded(max_size);
   if (!result_vec_u8.has_value()) {
     rust::read::BoundedReadError err = std::move(result_vec_u8).err();
@@ -132,7 +132,7 @@ GzEncoder GzEncoder::create(absl::string_view data, Compression level) {
 }
 
 absl::StatusOr<VecU8Wrapper> GzEncoder::read_to_end() {
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
       encoder_.read_to_end();
   if (!result_vec_u8.has_value()) {
     // Potential errors only include system errors when reading from the
@@ -167,7 +167,7 @@ std::optional<GzHeader> GzDecoderImpl<RustDecoder>::header() const {
 
 template <typename RustDecoder>
 absl::Status GzDecoderImpl<RustDecoder>::write_all(absl::string_view data) {
-  rs_std::Result<rs_std::unit_t, rs::Vec<uint8_t>> result_unit =
+  rs::Result<rs::unit_t, rs::Vec<uint8_t>> result_unit =
       decoder_.write_all(absl::Span<const uint8_t>(
           reinterpret_cast<const uint8_t*>(data.data()), data.size()));
   if (!result_unit.has_value()) {
@@ -185,7 +185,7 @@ absl::Status GzDecoderImpl<RustDecoder>::write_all(absl::string_view data) {
 
 template <typename RustDecoder>
 absl::StatusOr<VecU8Wrapper> GzDecoderImpl<RustDecoder>::finish() && {
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
       std::move(decoder_).finish();
   if (!result_vec_u8.has_value()) {
     // Potential errors from flate2 crate
@@ -205,7 +205,7 @@ GzEncoder GzEncoder::create(Compression level) {
 }
 
 absl::Status GzEncoder::write_all(absl::string_view data) {
-  rs_std::Result<rs_std::unit_t, rs::Vec<uint8_t>> result_unit =
+  rs::Result<rs::unit_t, rs::Vec<uint8_t>> result_unit =
       encoder_.write_all(absl::Span<const uint8_t>(
           reinterpret_cast<const uint8_t*>(data.data()), data.size()));
   if (!result_unit.has_value()) {
@@ -220,7 +220,7 @@ absl::Status GzEncoder::write_all(absl::string_view data) {
 }
 
 absl::StatusOr<VecU8Wrapper> GzEncoder::finish() && {
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result_vec_u8 =
       std::move(encoder_).finish();
   if (!result_vec_u8.has_value()) {
     // Potential errors only include system errors when using the

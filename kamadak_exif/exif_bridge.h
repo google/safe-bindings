@@ -14,8 +14,8 @@
 #include "absl/container/chunked_queue.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "support/rs_std/slice_ref.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/slice_ref.h"
+#include "support/rs/vec.h"
 
 namespace security::exif_bridge {
 
@@ -734,8 +734,7 @@ class Writer final {
    * writer can reference them without risking use-after-free.
    */
   std::array<std::vector<std::vector<uint8_t>>, 2> tiles_storage_;
-  std::array<std::vector<rs_std::SliceRef<const uint8_t>>, 2>
-      tiles_refs_storage_;
+  std::array<std::vector<rs::SliceRef<const uint8_t>>, 2> tiles_refs_storage_;
 
   /**
    * Storage for strips data corresponding to the IFD. There are only 2 IFDs, so
@@ -743,8 +742,7 @@ class Writer final {
    * writer can reference them without risking use-after-free.
    */
   std::array<std::vector<std::vector<uint8_t>>, 2> strips_storage_;
-  std::array<std::vector<rs_std::SliceRef<const uint8_t>>, 2>
-      strips_refs_storage_;
+  std::array<std::vector<rs::SliceRef<const uint8_t>>, 2> strips_refs_storage_;
 
   // writer_ must be declared last to ensure other members it might reference
   // are destroyed after it.

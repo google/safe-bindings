@@ -11,7 +11,8 @@
 #include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "support/rs_std/str_ref.h"
+#include "support/rs/option.h"
+#include "support/rs/str_ref.h"
 #include "crubit/rust.h"
 
 namespace security::yaml {
@@ -59,7 +60,7 @@ class NodeView {
   // Accesses an element in a map by key.
   // Returns a `NodeView` for which `IsDefined()` is false if the node is not a
   // map, the key is not found, or the key is null or not valid UTF-8.
-  NodeView operator[](rs_std::StrRef key) const;
+  NodeView operator[](rs::StrRef key) const;
   NodeView operator[](const char* key) const;
   NodeView operator[](absl::string_view key) const;
 
@@ -67,7 +68,7 @@ class NodeView {
   std::optional<NodeView> Get(size_t index) const;
 
   // A safer version of `operator[]` for map.
-  std::optional<NodeView> Get(rs_std::StrRef key) const;
+  std::optional<NodeView> Get(rs::StrRef key) const;
 
   // For map iteration by index.
   NodeView get_key_at_index(size_t index) const;
@@ -155,7 +156,7 @@ class NodeView::Iterator {
     if (!node_ || !has_value_ || !rust_iter_.has_value()) return;
 
     rust::NodeView key;
-    rs_std::Option<rust::NodeView> value;
+    rs::Option<rust::NodeView> value;
     has_value_ = rust_iter_->next(key, value);
 
     if (has_value_) {
@@ -208,7 +209,7 @@ class Node {
   // Accesses an element in a map by key.
   // Returns a `NodeView` for which `IsDefined()` is false if the node is not a
   // map, the key is not found, or the key is null or not valid UTF-8.
-  NodeView operator[](rs_std::StrRef key) const ABSL_ATTRIBUTE_LIFETIME_BOUND;
+  NodeView operator[](rs::StrRef key) const ABSL_ATTRIBUTE_LIFETIME_BOUND;
   NodeView operator[](const char* key) const ABSL_ATTRIBUTE_LIFETIME_BOUND;
   NodeView operator[](absl::string_view key) const
       ABSL_ATTRIBUTE_LIFETIME_BOUND;
@@ -223,7 +224,7 @@ class Node {
   // A safer version of `operator[]` for sequence.
   std::optional<NodeView> Get(size_t index) const ABSL_ATTRIBUTE_LIFETIME_BOUND;
   // A safer version of `operator[]` for map.
-  std::optional<NodeView> Get(rs_std::StrRef key) const
+  std::optional<NodeView> Get(rs::StrRef key) const
       ABSL_ATTRIBUTE_LIFETIME_BOUND;
 
   // Sets the value at a given index in a sequence.
@@ -258,7 +259,7 @@ std::ostream& operator<<(std::ostream& out, const Node& node);
 // Parses a YAML string `input` and returns an owning `Node`.
 // Returns `absl::InvalidArgumentError` if `input` is null, not valid UTF-8, or
 // fails YAML parsing.
-absl::StatusOr<Node> Load(rs_std::StrRef input);
+absl::StatusOr<Node> Load(rs::StrRef input);
 absl::StatusOr<Node> Load(absl::string_view input);
 absl::StatusOr<Node> Load(const char* input);
 

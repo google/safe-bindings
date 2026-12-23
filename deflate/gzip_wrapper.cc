@@ -8,8 +8,8 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "support/rs_std/result.h"
-#include "support/rs_std/vec.h"
+#include "support/rs/result.h"
+#include "support/rs/vec.h"
 #include "crubit_helpers/string_conversions.h"
 #include "flate2.h"
 #include "crubit/rust.h"
@@ -29,8 +29,7 @@ absl::StatusOr<VecU8Wrapper> CompressGzip(absl::string_view contents,
           reinterpret_cast<const uint8_t*>(contents.data()), contents.size()),
       rust::Compression::new_(compression_level));
 
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      encoder.read_to_end();
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result = encoder.read_to_end();
   if (!result.has_value()) {
     // Potential errors only include system errors when reading from the
     // underlying string_view.
@@ -43,8 +42,7 @@ absl::StatusOr<VecU8Wrapper> CompressGzip(absl::string_view contents,
 absl::StatusOr<VecU8Wrapper> UncompressGzip(absl::string_view compressed) {
   auto decoder = rust::read::GzDecoder::create(absl::Span<const uint8_t>(
       reinterpret_cast<const uint8_t*>(compressed.data()), compressed.size()));
-  rs_std::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      decoder.read_to_end();
+  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result = decoder.read_to_end();
   if (!result.has_value()) {
     // Potential errors from flate2 crate
     // - Invalid gzip header or invalid checksum. Error locations:
