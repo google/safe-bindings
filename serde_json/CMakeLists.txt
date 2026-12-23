@@ -9,6 +9,7 @@ project(serde_json
   VERSION 0.1.0
   LANGUAGES CXX)
 
+set(CMAKE_SKIP_INSTALL_RULES ON)
 include(FetchContent)
 
 FetchContent_Declare(
@@ -47,4 +48,17 @@ add_dependencies(serde_json crubit_support)
 add_executable(serde_json_example main.cc)
 target_link_libraries(serde_json_example PRIVATE
   serde_json
+)
+
+enable_testing()
+
+add_test(NAME serde_json_example COMMAND serde_json_example)
+set_tests_properties(serde_json_example PROPERTIES LABELS example)
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+add_test(
+  NAME serde_json_rust_test
+  COMMAND "${CARGO_EXECUTABLE}" test
+    --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo_test"
 )
