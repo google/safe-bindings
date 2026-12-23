@@ -11,10 +11,11 @@
 # - Without a usable BASE_SHA (scheduled and manual runs, new branches), every
 #   binding is built.
 # - Otherwise only the bindings whose directories changed since BASE_SHA are
-#   built. A change to anything outside a binding directory, such as
-#   rust-toolchain.toml, .github/, ci/ or crubit_helpers/, builds every binding
-#   because it can affect all of them. Top-level documentation builds nothing,
-#   and jxl_bridge/ is temporarily skipped while it lacks a CMakeLists.txt.
+#   built. A change to shared directories or files (crubit_helpers/, or
+#   anything without a CMakeLists.txt such as rust-toolchain.toml, .github/,
+#   or ci/) builds every binding because it can affect all of them. Top-level
+#   documentation builds nothing, and jxl_bridge/ is temporarily skipped while
+#   it lacks a CMakeLists.txt.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -48,7 +49,7 @@ while IFS= read -r entry; do
   if [[ -z "${entry}" ]]; then
     continue
   fi
-  if [[ ! -f "${entry}/CMakeLists.txt" ]]; then
+  if [[ ! -f "${entry}/CMakeLists.txt" || "${entry}" == "crubit_helpers" ]]; then
     # jxl_bridge does not have an OSS CMake build yet; skip it rather than
     # treating it as shared infrastructure that rebuilds every other binding.
     if [[ "${entry}" == "jxl_bridge" ]]; then
