@@ -121,12 +121,19 @@ fn normalize_whitespace(input: &[u8]) -> Cow<'_, [u8]> {
 }
 
 /// Fast byte-level check matching `source.chars().all(|c| c.is_xml_char())`.
+fn is_all_xml_chars(source: &str) -> bool {
+    xml_char_span(source) == source.len()
+}
+
+/// Returns the byte offset of the first character in `source` that XML 1.0 does not allow, or
+/// `source.len()` if there is none, matching
+/// `source.find(|c: char| !c.is_xml_char()).unwrap_or(source.len())`.
 ///
 /// Because `source` is valid UTF-8 (so surrogates cannot appear) and `0xEF` can only appear as a
 /// 3-byte UTF-8 lead byte, the only illegal XML 1.0 characters are control bytes below `0x20`
 /// (other than tab, LF, and CR) and the 3-byte sequences `[0xEF, 0xBF, 0xBE]` (U+FFFE) and
 /// `[0xEF, 0xBF, 0xBF]` (U+FFFF).
-fn is_all_xml_chars(source: &str) -> bool {
+fn xml_char_span(source: &str) -> usize {
     #[inline(always)]
     fn is_safe_byte(b: u8) -> bool {
         ((b >= 0x20) & (b != 0xEF)) | (b == b'\t') | (b == b'\n') | (b == b'\r')
@@ -142,7 +149,7 @@ fn is_all_xml_chars(source: &str) -> bool {
                     && (b != 0xEF
                         || matches!(bytes.get(i + j + 1..i + j + 3), Some(&[0xBF, 0xBE | 0xBF])))
                 {
-                    return false;
+                    return i + j;
                 }
             }
         }
@@ -152,10 +159,22 @@ fn is_all_xml_chars(source: &str) -> bool {
         if !is_safe_byte(b)
             && (b != 0xEF || matches!(bytes.get(i + j + 1..i + j + 3), Some(&[0xBF, 0xBE | 0xBF])))
         {
-            return false;
+            return i + j;
         }
     }
-    true
+    bytes.len()
+}
+
+/// Returns the length of the longest prefix of `input` that is valid UTF-8 and only has characters
+/// that XML 1.0 allows (https://www.w3.org/TR/xml/#charsets), i.e. the offset of the first byte for
+/// which `QuickReader::create` would reject `input`, or `input.len()` if there is none.
+pub fn span_valid_xml_chars(input: &[u8]) -> usize {
+    let valid_utf8 = match str::from_utf8(input) {
+        Ok(s) => s,
+        // The prefix before `valid_up_to()` is valid UTF-8, so this never falls back to "".
+        Err(e) => str::from_utf8(&input[..e.valid_up_to()]).unwrap_or_default(),
+    };
+    xml_char_span(valid_utf8)
 }
 
 /// Single-pass decomposition and XML `NCName` validation of a qualified name.
@@ -2611,6 +2630,12 @@ mod tests {
             buf.push(ch);
             buf.push_str("_tail");
             expect_eq!(is_all_xml_chars(&buf), expected, "surrounded U+{:04X}", ch as u32);
+            expect_eq!(
+                xml_char_span(&buf),
+                if expected { buf.len() } else { "ascii_".len() },
+                "surrounded U+{:04X}",
+                ch as u32
+            );
         }
         // Valid 2-, 3- (including 0xEF-lead), and 4-byte UTF-8 chars followed by illegal chars.
         for valid_ch in ['\u{00E9}', '\u{20AC}', '\u{FEFF}', '\u{FFFD}', '\u{1F600}'] {
@@ -2643,7 +2668,38 @@ mod tests {
                     prefix_len,
                     ch as u32
                 );
+                expect_eq!(
+                    xml_char_span(&buf),
+                    if ch.is_xml_char() { buf.len() } else { prefix_len },
+                    "chunk boundary prefix_len={} U+{:04X}",
+                    prefix_len,
+                    ch as u32
+                );
             }
         }
+    }
+
+    #[gtest]
+    fn test_span_valid_xml_chars() {
+        expect_eq!(span_valid_xml_chars(b""), 0);
+        expect_eq!(span_valid_xml_chars(b"<a>\t\r\n</a>"), 10);
+        // Valid non-ASCII characters, including other 3-byte sequences with a 0xEF lead byte.
+        let valid = "<a>\u{00E9}\u{FEFF}\u{FFFD}\u{1F600}</a>";
+        expect_eq!(span_valid_xml_chars(valid.as_bytes()), valid.len());
+        // Characters that XML does not allow.
+        expect_eq!(span_valid_xml_chars(b"<a>\x00</a>"), 3);
+        expect_eq!(span_valid_xml_chars(b"<a>\x0B</a>"), 3);
+        expect_eq!(span_valid_xml_chars("<a>\u{FFFE}</a>".as_bytes()), 3);
+        expect_eq!(span_valid_xml_chars("<a>\u{FFFF}</a>".as_bytes()), 3);
+        // Invalid UTF-8: Latin-1, a lone continuation byte, and a truncated sequence.
+        expect_eq!(span_valid_xml_chars(b"<a>caf\xE9</a>"), 6);
+        expect_eq!(span_valid_xml_chars(b"<a>\x80</a>"), 3);
+        expect_eq!(span_valid_xml_chars(b"<a>\xE2\x82"), 3);
+        // Whichever of invalid UTF-8 and an illegal character comes first.
+        expect_eq!(span_valid_xml_chars(b"a\x01\xFF"), 1);
+        expect_eq!(span_valid_xml_chars(b"ab\xFF\x01"), 2);
+        // Past the first 32-byte chunk.
+        let long = format!("{}\x00", "a".repeat(40));
+        expect_eq!(span_valid_xml_chars(long.as_bytes()), 40);
     }
 }

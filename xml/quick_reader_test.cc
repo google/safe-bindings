@@ -980,6 +980,19 @@ INSTANTIATE_TEST_SUITE_P(
             .encoding = "UTF-8",
         }));
 
+TEST(SpanValidXmlCharsTest, ReturnsLengthOfValidPrefix) {
+  EXPECT_EQ(SpanValidXmlChars(""), 0);
+  // U+00E9 and U+FEFF are allowed.
+  EXPECT_EQ(SpanValidXmlChars("<a>\t\r\n\xC3\xA9\xEF\xBB\xBF</a>"), 15);
+  // Characters that XML does not allow.
+  EXPECT_EQ(SpanValidXmlChars(absl::string_view("<a>\0</a>", 8)), 3);
+  EXPECT_EQ(SpanValidXmlChars("<a>\x0B</a>"), 3);
+  EXPECT_EQ(SpanValidXmlChars("<a>\xEF\xBF\xBE</a>"), 3);  // U+FFFE
+  // Invalid UTF-8: Latin-1 and a truncated sequence.
+  EXPECT_EQ(SpanValidXmlChars("<a>caf\xE9</a>"), 6);
+  EXPECT_EQ(SpanValidXmlChars("<a>\xE2\x82"), 3);
+}
+
 struct EntityExpansion {
   absl::string_view xml;
   absl::string_view expanded;
