@@ -67,3 +67,23 @@ target_link_libraries(roaring_bridge_cc_test PRIVATE
   GTest::gmock
 )
 gtest_discover_tests(roaring_bridge_cc_test TEST_PREFIX "roaring_bridge_cc_test.")
+
+FetchContent_Declare(
+  google_benchmark
+  GIT_REPOSITORY https://github.com/google/benchmark.git
+  GIT_TAG v1.9.1
+  FIND_PACKAGE_ARGS NAMES benchmark
+)
+set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(google_benchmark)
+
+add_executable(roaring_bridge_benchmark roaring_bridge_benchmark.cc)
+target_include_directories(roaring_bridge_benchmark PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(roaring_bridge_benchmark PRIVATE
+  roaring_bridge_lib
+  absl::span
+  benchmark::benchmark
+)
