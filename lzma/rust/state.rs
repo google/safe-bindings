@@ -316,10 +316,6 @@ pub(crate) unsafe fn lzma_options_from_c(
 /// Validates the constraints liblzma enforces when *initializing* an LZMA1/LZMA2 encoder:
 /// `is_options_valid()` in `lzma/lzma_encoder.c` plus the LZ encoder's dictionary size
 /// range.
-///
-/// These are deliberately kept out of [`lzma_options_from_c`] because
-/// `lzma_properties_encode` does not apply them: it happily encodes options that no
-/// encoder would accept.
 pub(crate) fn validate_encoder_options(opts: &lzma_options_lzma) -> Result<(), lzma_ret> {
     if opts.dict_size < LZMA_DICT_SIZE_MIN || opts.dict_size > LZMA_DICT_SIZE_MAX {
         return Err(LZMA_OPTIONS_ERROR);
