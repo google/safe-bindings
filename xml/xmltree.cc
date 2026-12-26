@@ -334,11 +334,41 @@ absl::Status XmlDocument::SetRoot(XmlNodeId node_id) {
 }
 
 absl::StatusOr<XmlNodeId> XmlDocument::CreateElement(absl::string_view name) {
-  std::optional<StrRef> str_ref = StrRef::FromUtf8(name);
-  if (!str_ref.has_value()) {
+  return CreateElement(name, std::nullopt);
+}
+
+absl::StatusOr<XmlNodeId> XmlDocument::CreateElement(
+    absl::string_view name, std::optional<Namespace> ns) {
+  std::optional<StrRef> name_ref = StrRef::FromUtf8(name);
+  if (!name_ref.has_value()) {
     return absl::InvalidArgumentError("Invalid UTF-8 name in CreateElement");
   }
-  return XmlNodeId(doc_.create_element(*str_ref));
+  std::optional<StrRef> prefix_ref;
+  std::optional<StrRef> uri_ref;
+  if (ns.has_value()) {
+    if (ns->uri.empty()) {
+      return absl::InvalidArgumentError(
+          "Element namespace URI cannot be empty");
+    }
+    if (!ns->prefix.empty()) {
+      prefix_ref = StrRef::FromUtf8(ns->prefix);
+      if (!prefix_ref.has_value()) {
+        return absl::InvalidArgumentError(
+            "Invalid UTF-8 prefix in CreateElement");
+      }
+    }
+    uri_ref = StrRef::FromUtf8(ns->uri);
+    if (!uri_ref.has_value()) {
+      return absl::InvalidArgumentError(
+          "Invalid UTF-8 namespace_uri in CreateElement");
+    }
+  }
+  Result<NodeId, TreeError> res = doc_.create_element_with_ns(
+      *name_ref, std::move(prefix_ref), std::move(uri_ref));
+  if (!res.has_value()) {
+    return TreeErrorToStatus(res.err());
+  }
+  return XmlNodeId(*res);
 }
 
 absl::StatusOr<XmlNodeId> XmlDocument::CreateTextNode(
