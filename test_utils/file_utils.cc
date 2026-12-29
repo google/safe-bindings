@@ -1,12 +1,10 @@
-#include "test_file_utils.h"
+#include "test_utils/file_utils.h"
 
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
-#include <ios>
 #include <memory>
 #include <string>
 
@@ -18,38 +16,59 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
-namespace security::zip::test_utils {
+namespace security::safe_bindings::test_utils {
 namespace {
 
 struct FileCloser {
   void operator()(std::FILE* file) const { std::fclose(file); }
 };
 
+absl::Status MakeIoError(int err, absl::string_view operation,
+                         absl::string_view path) {
+  std::string message = absl::StrCat("Failed to ", operation, " ", path);
+  if (err != 0) {
+    return absl::ErrnoToStatus(err, message);
+  }
+  return absl::InternalError(message);
+}
+
 }  // namespace
+
+ScopedTempFile::~ScopedTempFile() { std::remove(path_.c_str()); }
 
 std::string JoinPath(absl::string_view base, absl::string_view child) {
   if (base.empty()) {
     return std::string(child);
   }
-  if (base.back() == '/') {
-    return absl::StrCat(base, child);
+  if (child.empty()) {
+    return std::string(base);
+  }
+  while (!base.empty() && base.back() == '/') {
+    base.remove_suffix(1);
+  }
+  while (!child.empty() && child.front() == '/') {
+    child.remove_prefix(1);
+  }
+  if (base.empty()) {
+    return absl::StrCat("/", child);
   }
   return absl::StrCat(base, "/", child);
 }
 
-std::string GetTestFilePath(absl::string_view filename) {
-#ifdef ZIP_TESTDATA_DIR
-  return JoinPath(ZIP_TESTDATA_DIR, filename);
+std::string GetTestdataPath(absl::string_view repo_relative_dir,
+                            absl::string_view filename) {
+#ifdef SAFE_BINDINGS_ROOT_DIR
+  return JoinPath(JoinPath(SAFE_BINDINGS_ROOT_DIR, repo_relative_dir),
+                  filename);
 #else
-  return JoinPath("testdata", filename);
+  return JoinPath(repo_relative_dir, filename);
 #endif
 }
 
 absl::StatusOr<std::string> ReadFileBytes(const std::string& path) {
   std::unique_ptr<std::FILE, FileCloser> file(std::fopen(path.c_str(), "rb"));
   if (file == nullptr) {
-    const int err = errno;
-    return absl::ErrnoToStatus(err, absl::StrCat("Could not open ", path));
+    return MakeIoError(errno, "open", path);
   }
   std::string contents;
   char buffer[4096];
@@ -57,29 +76,31 @@ absl::StatusOr<std::string> ReadFileBytes(const std::string& path) {
     contents.append(buffer, n);
   }
   if (std::ferror(file.get()) != 0) {
-    return absl::InternalError(absl::StrCat("Failed to read ", path));
+    return MakeIoError(errno, "read", path);
   }
   return contents;
 }
 
 absl::Status WriteFileBytes(const std::string& path,
                             absl::string_view content) {
-  std::ofstream file(path, std::ios::binary);
-  if (!file.is_open()) {
-    return absl::InternalError(absl::StrCat("Could not open ", path));
+  std::unique_ptr<std::FILE, FileCloser> file(std::fopen(path.c_str(), "wb"));
+  if (file == nullptr) {
+    return MakeIoError(errno, "open", path);
   }
-  if (!content.empty()) {
-    file.write(content.data(), static_cast<std::streamsize>(content.size()));
+  if (!content.empty() &&
+      std::fwrite(content.data(), 1, content.size(), file.get()) !=
+          content.size()) {
+    return MakeIoError(errno, "write", path);
   }
-  file.close();
-  if (!file) {
-    return absl::InternalError(absl::StrCat("Failed to write ", path));
+  if (std::fclose(file.release()) != 0) {
+    return MakeIoError(errno, "close", path);
   }
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::string> ReadTestFile(absl::string_view filename) {
-  return ReadFileBytes(GetTestFilePath(filename));
+absl::StatusOr<std::string> ReadTestdataFile(
+    absl::string_view repo_relative_dir, absl::string_view filename) {
+  return ReadFileBytes(GetTestdataPath(repo_relative_dir, filename));
 }
 
 absl::StatusOr<std::string> GetTempFilePathWithRandomName(
@@ -101,10 +122,10 @@ absl::StatusOr<std::string> GetTempFilePathWithRandomName(
       if (err == ENOENT) {
         return path;
       }
-      return absl::ErrnoToStatus(err, absl::StrCat("Could not probe ", path));
+      return MakeIoError(err, "probe", path);
     }
   }
   return absl::InternalError("Failed to generate unused temporary file path");
 }
 
-}  // namespace security::zip::test_utils
+}  // namespace security::safe_bindings::test_utils
