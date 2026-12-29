@@ -7,8 +7,8 @@ use std::ffi::c_void;
 use crate::helpers::{mf_to_c, mode_to_c};
 use crate::types::{
     self, lzma_allocator, lzma_bool, lzma_filter, lzma_options_delta, lzma_options_lzma, lzma_ret,
-    LZMA_DELTA_TYPE_BYTE, LZMA_MEM_ERROR, LZMA_MF_BT4, LZMA_MODE_NORMAL, LZMA_OK,
-    LZMA_OPTIONS_ERROR, LZMA_PROG_ERROR,
+    LZMA_DELTA_TYPE_BYTE, LZMA_LCLP_MAX, LZMA_MEM_ERROR, LZMA_MF_BT4, LZMA_MODE_NORMAL, LZMA_OK,
+    LZMA_OPTIONS_ERROR, LZMA_PB_MAX, LZMA_PROG_ERROR,
 };
 
 const PRESET_EXTREME: u32 = 0x80000000;
@@ -180,18 +180,18 @@ fn lzma_properties_encode_inner(f: &lzma_filter, props_slice: &mut [u8]) -> lzma
             // SAFETY: As documented in the public safety invariant, the caller guarantees
             // `f.options` is a valid pointer to an initialized `lzma_options_lzma` state
             // for LZMA1 filters.
-            let rust_opts_result =
-                unsafe { crate::state::lzma_options_from_c(f.options.cast::<lzma_options_lzma>()) };
+            let opts = unsafe { &*f.options.cast::<lzma_options_lzma>() };
+            if opts.lc > LZMA_LCLP_MAX
+                || opts.lp > LZMA_LCLP_MAX
+                || opts.lc + opts.lp > LZMA_LCLP_MAX
+                || opts.pb > LZMA_PB_MAX
+            {
+                return LZMA_PROG_ERROR;
+            }
 
-            let rust_opts = match rust_opts_result {
-                Ok(opts) => opts,
-                Err(e) => return e,
-            };
-
-            let props_byte = rust_opts.get_props();
-            props_slice[0] = props_byte;
-            let dict_bytes = rust_opts.dict_size.to_le_bytes();
-            props_slice[1..5].copy_from_slice(&dict_bytes);
+            props_slice[0] =
+                ((opts.pb * LZMA1_NUM_LP_VALUES + opts.lp) * LZMA1_NUM_LC_VALUES + opts.lc) as u8;
+            props_slice[1..5].copy_from_slice(&opts.dict_size.to_le_bytes());
             LZMA_OK
         }
         FILTER_LZMA2 => {
@@ -307,12 +307,12 @@ fn alloc_options<T>(options: T) -> Result<*mut c_void, lzma_ret> {
 fn lzma_properties_decode_inner(f: &mut lzma_filter, props: &[u8]) -> lzma_ret {
     match f.id {
         FILTER_LZMA1 => {
-            if props.len() != 5 {
+            let &[props_byte, d0, d1, d2, d3] = props else {
                 return LZMA_OPTIONS_ERROR;
-            }
-            let props_byte = props[0];
-            let raw_dict_size = u32::from_le_bytes(props[1..5].try_into().unwrap());
-            let dict_size = raw_dict_size.max(LZMA_DICT_SIZE_MIN);
+            };
+            // Preserve the raw 32-bit dict_size verbatim (including values < 4096) to match
+            // liblzma; the LZMA decoder enforces its minimum dictionary size at init time.
+            let dict_size = u32::from_le_bytes([d0, d1, d2, d3]);
 
             // The properties byte is encoded as `(pb * 5 + lp) * 9 + lc`.
             let lc = (props_byte % LZMA1_NUM_LC_VALUES as u8) as u32;
@@ -320,7 +320,7 @@ fn lzma_properties_decode_inner(f: &mut lzma_filter, props: &[u8]) -> lzma_ret {
             let lp = (remainder % LZMA1_NUM_LP_VALUES as u8) as u32;
             let pb = (remainder / LZMA1_NUM_LP_VALUES as u8) as u32;
 
-            if pb > 4 || lc + lp > 4 {
+            if pb > LZMA_PB_MAX || lc + lp > LZMA_LCLP_MAX {
                 return LZMA_OPTIONS_ERROR;
             }
 
@@ -429,8 +429,9 @@ fn lzma_properties_decode_inner(f: &mut lzma_filter, props: &[u8]) -> lzma_ret {
             }
             LZMA_OK
         }
-        ..=VLI_MAX => LZMA_OPTIONS_ERROR,
-        _ => LZMA_PROG_ERROR,
+        // Match liblzma's `lzma_properties_decode`, which returns LZMA_OPTIONS_ERROR for any
+        // unsupported filter ID (including IDs > LZMA_VLI_MAX).
+        _ => LZMA_OPTIONS_ERROR,
     }
 }
 
