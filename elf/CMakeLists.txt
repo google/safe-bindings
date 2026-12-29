@@ -107,7 +107,12 @@ target_link_libraries(elf_bridge_test PRIVATE
   GTest::gmock
   GTest::gtest_main
 )
-gtest_discover_tests(elf_bridge_test TEST_PREFIX "elf_bridge_test.")
+set(ELF_CTEST_TMPDIR "${CMAKE_CURRENT_BINARY_DIR}/ctest_tmp")
+file(MAKE_DIRECTORY "${ELF_CTEST_TMPDIR}")
+gtest_discover_tests(elf_bridge_test
+  TEST_PREFIX "elf_bridge_test."
+  PROPERTIES ENVIRONMENT "TEST_TMPDIR=${ELF_CTEST_TMPDIR}"
+)
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 add_test(
