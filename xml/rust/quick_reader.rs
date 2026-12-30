@@ -1042,6 +1042,15 @@ impl<'a> QuickReader<'a> {
                             return Err(XmlError::invalid_argument("\"]]>\" in text"));
                         }
                     }
+                    Event::Decl(_) if self.reject_malformed_markup && begin != self.bom_len => {
+                        // The XML declaration must be at the very start of the document, after the
+                        // byte order mark if there is one (https://www.w3.org/TR/xml/#NT-document).
+                        // quick-xml accepts it anywhere.
+                        self.last_error_position = begin;
+                        return Err(XmlError::invalid_argument(
+                            "XML declaration not at the start of the document",
+                        ));
+                    }
                     Event::DocType(_) if self.reject_malformed_markup => {
                         // The document type declaration must also be at most once, and before the
                         // root element (https://www.w3.org/TR/xml/#NT-prolog). quick-xml accepts it
@@ -1725,6 +1734,12 @@ mod tests {
             ("<!DOCTYPE 1 SYSTEM 'a.dtd'><a>&e;</a>", 0),
             // After a byte order mark, which `begin` counts.
             ("\u{FEFF}<!doctype a><a/>", 3),
+            // An XML declaration that is not at the very start of the document, after the byte
+            // order mark if there is one.
+            (" <?xml version='1.0'?><a/>", 1),
+            ("\u{FEFF} <?xml version='1.0'?><a/>", 4),
+            ("<!-- c --><?xml version='1.0'?><a/>", 10),
+            ("<a/><?xml version='1.0'?>", 4),
             // A reference whose name is not valid.
             ("<a>x&a b;</a>", 4),
             ("<a>&1a;</a>", 3),
@@ -1744,6 +1759,7 @@ mod tests {
             "<!DOCTYPE a[ ]><a/>",
             "<!DOCTYPE a:b SYSTEM 'a.dtd'><a/>",
             "\u{FEFF}<!DOCTYPE a><a/>",
+            "\u{FEFF}<?xml version='1.0'?><a/>",
             "<a>&:a;&a::b;</a>",
             "<a x='1' y=\"2\"\n\tz='\"'/>",
             "<a x='1'></a>",
