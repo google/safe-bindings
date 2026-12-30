@@ -28,12 +28,12 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
+#include "test_utils/file_utils.h"
 #include "converters.h"
 #include "file.h"
 #include "read.h"
 #include "reader.h"
 #include "reader_status.h"
-#include "test_file_utils.h"
 #include "write.h"
 
 namespace {
@@ -41,21 +41,30 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
-using ::security::zip::test_utils::GetTempFilePathWithRandomName;
-using ::security::zip::test_utils::GetTestFilePath;
-using ::security::zip::test_utils::JoinPath;
-using ::security::zip::test_utils::ReadFileBytes;
-using ::security::zip::test_utils::ReadTestFile;
-using ::security::zip::test_utils::WriteFileBytes;
+using ::security::safe_bindings::test_utils::GetTempFilePathWithRandomName;
+using ::security::safe_bindings::test_utils::JoinPath;
+using ::security::safe_bindings::test_utils::ReadFileBytes;
+using ::security::safe_bindings::test_utils::WriteFileBytes;
 using ::testing::Each;
 using ::testing::Gt;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 
+constexpr absl::string_view kZipTestdataDir = "zip/testdata";
 constexpr absl::string_view kTestZipFile = "test_zip.zip";
 constexpr absl::string_view kTestfileNotInZIP = "notinzip";
 constexpr auto kTestfileNames =
     std::to_array<absl::string_view>({"binary", "text"});
+
+std::string GetTestFilePath(absl::string_view filename) {
+  return security::safe_bindings::test_utils::GetTestdataPath(kZipTestdataDir,
+                                                              filename);
+}
+
+absl::StatusOr<std::string> ReadTestFile(absl::string_view filename) {
+  return security::safe_bindings::test_utils::ReadTestdataFile(kZipTestdataDir,
+                                                               filename);
+}
 
 absl::Status VerifyArchiveContents(security::zip::ZipArchive& archive,
                                    security::zip::ZipWriter* writer = nullptr) {
