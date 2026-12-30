@@ -21,9 +21,17 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(Corrosion)
 
-corrosion_experimental_crubit(rust)
-corrosion_import_crate(MANIFEST_PATH rust/Cargo.toml)
+FetchContent_Declare(
+  googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG v1.18.0
+  FIND_PACKAGE_ARGS NAMES GTest
+)
+FetchContent_MakeAvailable(googletest)
 
+set(ABSL_BUILD_TEST_HELPERS ON CACHE BOOL "" FORCE)
+set(ABSL_USE_EXTERNAL_GOOGLETEST ON CACHE BOOL "" FORCE)
+set(ABSL_FIND_GOOGLETEST OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   absl
   GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
@@ -32,6 +40,9 @@ FetchContent_Declare(
   FIND_PACKAGE_ARGS NAMES absl
 )
 FetchContent_MakeAvailable(absl)
+
+corrosion_experimental_crubit(rust)
+corrosion_import_crate(MANIFEST_PATH rust/Cargo.toml)
 
 add_library(pixel_bridge pixel_bridge.cc pixel_bridge.h)
 target_include_directories(pixel_bridge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
@@ -55,6 +66,53 @@ target_link_libraries(pixel_bridge_example PRIVATE
 )
 
 enable_testing()
+include(GoogleTest)
 
 add_test(NAME pixel_bridge_example COMMAND pixel_bridge_example)
 set_tests_properties(pixel_bridge_example PROPERTIES LABELS example)
+
+add_subdirectory(
+  "${CMAKE_CURRENT_SOURCE_DIR}/../test_utils"
+  "${CMAKE_CURRENT_BINARY_DIR}/test_utils"
+)
+
+add_executable(pixel_bridge_test pixel_bridge_test.cc)
+target_link_libraries(pixel_bridge_test PRIVATE
+  pixel_bridge
+  safe_bindings_test_file_utils
+  absl::span
+  absl::status
+  absl::status_matchers
+  absl::statusor
+  absl::strings
+  GTest::gmock
+  GTest::gtest_main
+)
+gtest_discover_tests(pixel_bridge_test
+  TEST_PREFIX "pixel_bridge_test."
+)
+
+add_executable(pixel_bridge_rust_bindings_test
+  rust/pixel_bridge_rust_bindings_test.cc
+)
+target_link_libraries(pixel_bridge_rust_bindings_test PRIVATE
+  rust
+  safe_bindings_test_file_utils
+  absl::span
+  absl::status_matchers
+  absl::statusor
+  absl::strings
+  GTest::gmock
+  GTest::gtest_main
+)
+gtest_discover_tests(pixel_bridge_rust_bindings_test
+  TEST_PREFIX "pixel_bridge_rust_bindings_test."
+)
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+add_test(
+  NAME pixel_bridge_rust_test
+  COMMAND "${CARGO_EXECUTABLE}" test
+    --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo_test"
+)
