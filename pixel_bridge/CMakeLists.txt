@@ -58,3 +58,11 @@ enable_testing()
 
 add_test(NAME pixel_bridge_example COMMAND pixel_bridge_example)
 set_tests_properties(pixel_bridge_example PROPERTIES LABELS example)
+
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+add_test(
+  NAME pixel_bridge_rust_test
+  COMMAND "${CARGO_EXECUTABLE}" test
+    --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/cargo_test"
+)
