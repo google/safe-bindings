@@ -19,16 +19,26 @@
 #include "support/rs/unit.h"
 #include "support/rs/vec.h"
 #include "crubit_helpers/string_conversions.h"
+#include "test_utils/file_utils.h"
 #include "crubit/rust.h"
-#include "test_file_utils.h"
 
 namespace {
 
 using ::absl_testing::IsOk;
 using ::security::crubit_helpers::StringViewFromVecU8;
-using ::security::zip::test_utils::GetTempFilePathWithRandomName;
-using ::security::zip::test_utils::GetTestFilePath;
-using ::security::zip::test_utils::ReadTestFile;
+using ::security::safe_bindings::test_utils::GetTempFilePathWithRandomName;
+
+constexpr absl::string_view kZipTestdataDir = "zip/testdata";
+
+std::string GetTestFilePath(absl::string_view filename) {
+  return security::safe_bindings::test_utils::GetTestdataPath(kZipTestdataDir,
+                                                              filename);
+}
+
+absl::StatusOr<std::string> ReadTestFile(absl::string_view filename) {
+  return security::safe_bindings::test_utils::ReadTestdataFile(kZipTestdataDir,
+                                                               filename);
+}
 
 absl::Span<const uint8_t> SpanFromString(absl::string_view s) {
   return absl::Span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()),
