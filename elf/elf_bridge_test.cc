@@ -2,10 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <fstream>
-#include <ios>
-#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -19,15 +15,20 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "dump.h"
 #include "crubit/elf_cpp_bindings.h"
+#include "test_utils/file_utils.h"
 
 namespace {
 
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::security::safe_bindings::test_utils::GetTempFilePathWithRandomName;
+using ::security::safe_bindings::test_utils::ReadFileBytes;
+using ::security::safe_bindings::test_utils::ScopedTempFile;
+using ::security::safe_bindings::test_utils::WriteFileBytes;
 using ::testing::ContainsRegex;
 using ::testing::Eq;
 using ::testing::HasSubstr;
@@ -44,58 +45,9 @@ constexpr std::string_view kElfCcSysvPath = "elf_cc_sysv.elf";
 [[maybe_unused]] constexpr uint16_t kEmX8664 = 62;
 [[maybe_unused]] constexpr uint16_t kEmAArch64 = 183;
 
-// Joins a directory prefix and child path component with a path separator.
-std::string JoinPath(std::string_view base, std::string_view child) {
-  if (base.empty()) {
-    return std::string(child);
-  }
-  if (base.back() == '/') {
-    return absl::StrCat(base, child);
-  }
-  return absl::StrCat(base, "/", child);
-}
-
-// Resolves a fixture filename under the `elf/testdata` directory.
-std::string GetTestdataPath(std::string_view filename) {
-#ifdef ELF_TESTDATA_DIR
-  return JoinPath(ELF_TESTDATA_DIR, filename);
-#else
-  return JoinPath("testdata", filename);
-#endif
-}
-
-// Reads the entire contents of `path` in binary mode.
-absl::StatusOr<std::string> ReadFileBytes(const std::string& path) {
-  std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(
-      std::fopen(path.c_str(), "rb"), &std::fclose);
-  if (file == nullptr) {
-    return absl::NotFoundError(absl::StrCat("Could not open ", path));
-  }
-  std::string contents;
-  char buffer[4096];
-  while (size_t n = std::fread(buffer, 1, sizeof(buffer), file.get())) {
-    contents.append(buffer, n);
-  }
-  if (std::ferror(file.get()) != 0) {
-    return absl::InternalError(absl::StrCat("Failed to read ", path));
-  }
-  return contents;
-}
-
-// Writes `content` to `path` in binary mode, verifying flush and close.
-absl::Status WriteFileBytes(const std::string& path, std::string_view content) {
-  std::ofstream file(path, std::ios::binary);
-  if (!file.is_open()) {
-    return absl::InternalError(absl::StrCat("Could not open ", path));
-  }
-  if (!content.empty()) {
-    file.write(content.data(), static_cast<std::streamsize>(content.size()));
-  }
-  file.close();
-  if (!file) {
-    return absl::InternalError(absl::StrCat("Failed to write ", path));
-  }
-  return absl::OkStatus();
+std::string GetTestdataPath(absl::string_view filename) {
+  return security::safe_bindings::test_utils::GetTestdataPath("elf/testdata",
+                                                              filename);
 }
 
 struct ElfTestParam {
@@ -1216,9 +1168,13 @@ TEST(ElfStreamTest, OpenFailsOnInvalidPath) {
 }
 
 TEST(ElfStreamTest, OpenFailsOnNonElfFile) {
-  std::string bad_elf_path = JoinPath(testing::TempDir(), "bad_elf.txt");
-  ASSERT_THAT(WriteFileBytes(bad_elf_path, "this is not an elf file"), IsOk());
-  EXPECT_THAT(elf_bridge::ElfStream::Open(bad_elf_path),
+  absl::StatusOr<std::string> bad_elf_path =
+      GetTempFilePathWithRandomName("elf_bridge_test_");
+  ASSERT_THAT(bad_elf_path, IsOk());
+  ScopedTempFile bad_elf(*std::move(bad_elf_path));
+  ASSERT_THAT(WriteFileBytes(bad_elf.path(), "this is not an elf file"),
+              IsOk());
+  EXPECT_THAT(elf_bridge::ElfStream::Open(bad_elf.path()),
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
