@@ -19,3 +19,14 @@ jxl-image-rs-integration = { version = "0.8", optional = true }
 pic-scale-safe = "0.1"
 flate2 = ">=1.1, <1.1.10"  # NOTE(b/554658975): remove once exr and png support miniz_oxide >= 0.9 or Crubit supports multiple versions.
 tiff = { version = "0.11", features = ["deflate", "fax", "jpeg", "lzw"] }
+
+[dev-dependencies]
+googletest = "0.14"
+
+[[test]]
+name = "ico_entries_test"
+path = "ico_entries_test.rs"
+
+[[test]]
+name = "tiff_alpha_test"
+path = "tiff_alpha_test.rs"
