@@ -92,13 +92,16 @@ include(GoogleTest)
 add_test(NAME elf_example COMMAND elf_example)
 set_tests_properties(elf_example PROPERTIES LABELS example)
 
-add_executable(elf_bridge_test elf_bridge_test.cc)
-target_compile_definitions(elf_bridge_test PRIVATE
-  ELF_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata"
+add_subdirectory(
+  "${CMAKE_CURRENT_SOURCE_DIR}/../test_utils"
+  "${CMAKE_CURRENT_BINARY_DIR}/test_utils"
 )
+
+add_executable(elf_bridge_test elf_bridge_test.cc)
 target_link_libraries(elf_bridge_test PRIVATE
   elf_bridge
   elf_cpp_bindings
+  safe_bindings_test_file_utils
   absl::status
   absl::status_macros
   absl::status_matchers
