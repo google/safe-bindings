@@ -1924,5 +1924,102 @@ TEST(XmlDocumentTest, ParseAllowsNonNcnameXmlIdAndNormalizesWhitespace) {
               IsOkAndHolds(std::optional<std::string>("ll DD 6")));
 }
 
+TEST(XmlDocumentTest, CreateElementWithNamespace) {
+  static constexpr absl::string_view kWmlNs =
+      "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  absl::StatusOr<XmlDocument> doc = XmlDocument::Parse(
+      R"xml(<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:document>)xml");
+  ASSERT_THAT(doc, IsOk());
+
+  XmlNodeId root = doc->Root();
+  absl::StatusOr<XmlNodeId> para = doc->FindChildByName(root, "p");
+  ASSERT_THAT(para, IsOk());
+  ASSERT_TRUE(para->IsValid());
+
+  // Prefixed namespaced element: inherits ancestor xmlns:w without redundant
+  // namespace declarations on serialization.
+  absl::StatusOr<XmlNodeId> text_elem =
+      doc->CreateElement("t", Namespace{.uri = kWmlNs, .prefix = "w"});
+  ASSERT_THAT(text_elem, IsOk());
+  EXPECT_THAT(doc->GetName(*text_elem), IsOkAndHolds("t"));
+  EXPECT_THAT(doc->GetPrefix(*text_elem), IsOkAndHolds("w"));
+  EXPECT_THAT(doc->GetNamespace(*text_elem), IsOkAndHolds(kWmlNs));
+
+  absl::StatusOr<XmlNodeId> text_node = doc->CreateTextNode("Hello");
+  ASSERT_THAT(text_node, IsOk());
+  ASSERT_THAT(doc->AddChild(*text_elem, *text_node), IsOk());
+  ASSERT_THAT(doc->AddChild(*para, *text_elem), IsOk());
+
+  EXPECT_THAT(
+      doc->SerializeDocument(),
+      IsOkAndHolds(
+          R"xml(<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:t>Hello</w:t></w:p></w:document>)xml"));
+
+  // Default-namespace element (non-empty URI, empty prefix).
+  absl::StatusOr<XmlNodeId> default_ns_elem = doc->CreateElement(
+      "item", Namespace{.uri = "http://example.com/default", .prefix = ""});
+  ASSERT_THAT(default_ns_elem, IsOk());
+  EXPECT_THAT(doc->GetName(*default_ns_elem), IsOkAndHolds("item"));
+  EXPECT_THAT(doc->GetPrefix(*default_ns_elem), IsOkAndHolds(""));
+  EXPECT_THAT(doc->GetNamespace(*default_ns_elem),
+              IsOkAndHolds("http://example.com/default"));
+
+  // Un-namespaced element via std::nullopt.
+  absl::StatusOr<XmlNodeId> plain_elem =
+      doc->CreateElement("plain", std::nullopt);
+  ASSERT_THAT(plain_elem, IsOk());
+  EXPECT_THAT(doc->GetName(*plain_elem), IsOkAndHolds("plain"));
+  EXPECT_THAT(doc->GetPrefix(*plain_elem), IsOkAndHolds(""));
+  EXPECT_THAT(doc->GetNamespace(*plain_elem), IsOkAndHolds(""));
+
+  // Cloning preserves the element's namespace and prefix.
+  absl::StatusOr<XmlNodeId> cloned = doc->CloneNode(*text_elem);
+  ASSERT_THAT(cloned, IsOk());
+  EXPECT_THAT(doc->GetName(*cloned), IsOkAndHolds("t"));
+  EXPECT_THAT(doc->GetPrefix(*cloned), IsOkAndHolds("w"));
+  EXPECT_THAT(doc->GetNamespace(*cloned), IsOkAndHolds(kWmlNs));
+}
+
+TEST(XmlDocumentTest, CreateElementWithNamespaceDefaultNsSerialization) {
+  absl::StatusOr<XmlDocument> doc =
+      XmlDocument::Parse(R"xml(<root xmlns="http://example.com/ns"/>)xml");
+  ASSERT_THAT(doc, IsOk());
+
+  absl::StatusOr<XmlNodeId> child = doc->CreateElement(
+      "child", Namespace{.uri = "http://example.com/ns", .prefix = ""});
+  ASSERT_THAT(child, IsOk());
+  ASSERT_THAT(doc->AddChild(doc->Root(), *child), IsOk());
+
+  EXPECT_THAT(
+      doc->SerializeDocument(),
+      IsOkAndHolds(
+          R"xml(<?xml version="1.0" encoding="UTF-8"?><root xmlns="http://example.com/ns"><child /></root>)xml"));
+}
+
+TEST(XmlDocumentTest, CreateElementWithNamespaceErrors) {
+  absl::StatusOr<XmlDocument> doc = XmlDocument::Parse("<root/>");
+  ASSERT_THAT(doc, IsOk());
+
+  // Empty namespace URI is rejected (with or without prefix).
+  EXPECT_THAT(doc->CreateElement("elem", Namespace{.uri = "", .prefix = "w"}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(doc->CreateElement("elem", Namespace{.uri = "", .prefix = ""}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Invalid UTF-8 in name, prefix, or URI is rejected.
+  static constexpr absl::string_view kInvalidUtf8("\xFF\xFE", 2);
+  EXPECT_THAT(
+      doc->CreateElement(kInvalidUtf8, Namespace{.uri = "http://example.com/ns",
+                                                 .prefix = "w"}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      doc->CreateElement("elem", Namespace{.uri = "http://example.com/ns",
+                                           .prefix = kInvalidUtf8}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      doc->CreateElement("elem", Namespace{.uri = kInvalidUtf8, .prefix = "w"}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace security::xml

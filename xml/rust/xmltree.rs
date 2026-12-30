@@ -743,6 +743,46 @@ impl XmlDocument {
         })
     }
 
+    /// Creates a new, detached Element node in the document with an optional prefix and namespace
+    /// URI.
+    ///
+    /// Valid combinations of `(prefix, namespace_uri)`:
+    /// - `(None, None)`: element with no namespace.
+    /// - `(None, Some(uri))`: element in a default (unprefixed) namespace.
+    /// - `(Some(p), Some(uri))`: element with a prefixed namespace.
+    ///
+    /// Passing `Some("")` for either parameter or `Some(_)` for `prefix` with `None` for
+    /// `namespace_uri` is invalid and returns an error.
+    pub fn create_element_with_ns(
+        &mut self,
+        name: &str,
+        prefix: Option<&str>,
+        namespace_uri: Option<&str>,
+    ) -> Result<NodeId, TreeError> {
+        if prefix.is_some() && namespace_uri.is_none() {
+            return Err(TreeError::InvalidOperation(
+                "Element prefix cannot be set without namespace URI",
+            ));
+        }
+        if prefix == Some("") {
+            return Err(TreeError::InvalidOperation("Element prefix cannot be empty"));
+        }
+        if namespace_uri == Some("") {
+            return Err(TreeError::InvalidOperation("Element namespace URI cannot be empty"));
+        }
+        Ok(self.alloc_node(Node {
+            parent: None,
+            data: NodeData::Element {
+                name: name.to_string(),
+                prefix: prefix.map(|s| s.to_string()),
+                namespace: namespace_uri.map(|s| s.to_string()),
+                namespaces: None,
+                attributes: Vec::new(),
+                children: Vec::new(),
+            },
+        }))
+    }
+
     /// Creates a new, detached Text node in the document.
     pub fn create_text_node(&mut self, content: &str) -> NodeId {
         self.alloc_node(Node { parent: None, data: NodeData::Text(content.to_string()) })
@@ -1853,6 +1893,63 @@ mod tests {
             .expect("Expected simple entity-free DOCTYPE to parse");
         let root_id = doc.root.expect("Root element should exist");
         expect_eq!(doc.node_name(root_id)?, "html");
+        Ok(())
+    }
+
+    #[gtest]
+    fn test_create_element_with_ns() -> Result<(), TreeError> {
+        let mut doc = parse(
+            b"<w:doc xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>",
+            DEFAULT_MAX_DEPTH,
+        )
+        .expect("Failed to parse document");
+        let root_id = doc.root.expect("Root element should exist");
+
+        // Prefixed namespaced element inherits ancestor xmlns:w cleanly on serialization.
+        let run_id = doc.create_element_with_ns(
+            "t",
+            Some("w"),
+            Some("http://schemas.openxmlformats.org/wordprocessingml/2006/main"),
+        )?;
+        expect_eq!(doc.node_name(run_id)?, "t");
+        expect_eq!(doc.node_prefix(run_id)?, Some("w"));
+        expect_eq!(
+            doc.node_namespace(run_id)?,
+            Some("http://schemas.openxmlformats.org/wordprocessingml/2006/main")
+        );
+        let text_id = doc.create_text_node("hello");
+        doc.add_child(run_id, text_id)?;
+        doc.add_child(root_id, run_id)?;
+
+        let serialized = doc.serialize_document()?;
+        expect_eq!(
+            serialized,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <w:doc xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+            <w:t>hello</w:t></w:doc>"
+        );
+
+        // Default-namespace element (prefix = None, namespace_uri = Some(...)).
+        let default_ns_elem =
+            doc.create_element_with_ns("item", None, Some("http://example.com/default"))?;
+        expect_eq!(doc.node_name(default_ns_elem)?, "item");
+        expect_eq!(doc.node_prefix(default_ns_elem)?, None);
+        expect_eq!(doc.node_namespace(default_ns_elem)?, Some("http://example.com/default"));
+
+        // Un-namespaced element (prefix = None, namespace_uri = None).
+        let plain_elem = doc.create_element_with_ns("plain", None, None)?;
+        expect_eq!(doc.node_name(plain_elem)?, "plain");
+        expect_eq!(doc.node_prefix(plain_elem)?, None);
+        expect_eq!(doc.node_namespace(plain_elem)?, None);
+
+        // Invalid combinations return InvalidOperation.
+        expect_true!(doc.create_element_with_ns("bad", Some("w"), None).is_err());
+        expect_true!(doc
+            .create_element_with_ns("bad", Some(""), Some("http://example.com/ns"))
+            .is_err());
+        expect_true!(doc.create_element_with_ns("bad", Some("w"), Some("")).is_err());
+        expect_true!(doc.create_element_with_ns("bad", None, Some("")).is_err());
+
         Ok(())
     }
 }
