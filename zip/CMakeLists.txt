@@ -79,20 +79,9 @@ include(GoogleTest)
 add_test(NAME zip_example COMMAND zip_example)
 set_tests_properties(zip_example PROPERTIES LABELS example)
 
-add_library(zip_test_file_utils test_file_utils.cc test_file_utils.h)
-target_include_directories(zip_test_file_utils PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_definitions(zip_test_file_utils PRIVATE
-  ZIP_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata"
-)
-target_link_libraries(zip_test_file_utils
-  PUBLIC
-    absl::status
-    absl::statusor
-    absl::strings
-  PRIVATE
-    absl::random_distributions
-    absl::random_random
-    GTest::gtest
+add_subdirectory(
+  "${CMAKE_CURRENT_SOURCE_DIR}/../test_utils"
+  "${CMAKE_CURRENT_BINARY_DIR}/test_utils"
 )
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ctest_tmp")
@@ -104,7 +93,7 @@ target_link_libraries(zip_tests PRIVATE
   zip_read
   zip_reader
   zip_reader_status
-  zip_test_file_utils
+  safe_bindings_test_file_utils
   zip_write
   absl::absl_check
   absl::core_headers
@@ -129,7 +118,7 @@ add_executable(zip_wrapper_binding_tests rust/zip_wrapper_binding_tests.cc)
 target_link_libraries(zip_wrapper_binding_tests PRIVATE
   rust
   crubit_helpers
-  zip_test_file_utils
+  safe_bindings_test_file_utils
   absl::status
   absl::status_macros
   absl::status_matchers
