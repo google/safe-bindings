@@ -198,6 +198,62 @@ TEST(ExifBridgeTest, ParseExifError) {
                                          StrEq("Unexpected next IFD")));
 }
 
+TEST(ExifBridgeTest, ReaderContainerSpanTest) {
+  // Minimal valid JPEG container with an APP1 EXIF segment carrying a
+  // big-endian TIFF payload: IFD0 has ImageDescription="Sample" and an
+  // ExifIFD pointer to ExifVersion="0231".
+  static constexpr auto kJpegWithExif = std::to_array<uint8_t>(
+      {// JPEG SOI + APP1 marker + length (2 + 6 + 64 = 72 = 0x0048)
+       0xff, 0xd8, 0xff, 0xe1, 0x00, 0x48,
+       // EXIF header
+       'E', 'x', 'i', 'f', 0x00, 0x00,
+       // TIFF header (offset 0): big-endian, IFD0 at offset 8
+       'M', 'M', 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08,
+       // IFD0 (offset 8): 2 entries
+       0x00, 0x02,
+       // Entry 1: ImageDescription (0x010e), ASCII (2), count 7, offset 38
+       0x01, 0x0e, 0x00, 0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x26,
+       // Entry 2: ExifIFDPointer (0x8769), LONG (4), count 1, offset 46
+       0x87, 0x69, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x2e,
+       // Next IFD offset (offset 34): none
+       0x00, 0x00, 0x00, 0x00,
+       // ImageDescription value (offset 38): "Sample\0" + 1 pad byte
+       'S', 'a', 'm', 'p', 'l', 'e', 0x00, 0x00,
+       // Exif IFD (offset 46): 1 entry
+       0x00, 0x01,
+       // Entry 1: ExifVersion (0x9000), UNDEFINED (7), count 4, inline "0231"
+       0x90, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x04, '0', '2', '3', '1',
+       // Next IFD offset (offset 60): none
+       0x00, 0x00, 0x00, 0x00,
+       // JPEG EOI
+       0xff, 0xd9});
+
+  Reader reader;
+  absl::StatusOr<Exif> exif =
+      reader.read_from_container(absl::MakeConstSpan(kJpegWithExif));
+  ASSERT_THAT(exif, IsOk());
+
+  ASSERT_EQ(exif->buf().size(), 64);
+  EXPECT_EQ(exif->buf()[0], 'M');
+  EXPECT_EQ(exif->buf()[1], 'M');
+  EXPECT_EQ(exif->buf()[2], '\0');
+  EXPECT_EQ(exif->buf()[3], '\x2a');
+  EXPECT_FALSE(exif->little_endian());
+  EXPECT_EQ(exif->fields().size(), 2);
+
+  std::optional<Field> description =
+      exif->get_field(Tag::kImageDescription, In::kPrimary);
+  ASSERT_TRUE(description.has_value());
+  EXPECT_EQ(description->value(), Value::Ascii({"Sample"}));
+
+  std::optional<Field> exif_ver =
+      exif->get_field(Tag::kExifVersion, In::kPrimary);
+  ASSERT_TRUE(exif_ver.has_value());
+  EXPECT_EQ(StringViewFromVecU8(
+                exif_ver->value().display_as(Tag::kExifVersion).to_string()),
+            "2.31");
+}
+
 TEST(ExifBridgeTest, WriterPushFieldWrite) {
   Writer writer;
   // This scope is here as a sanity check. Even if field is out of scope, we
