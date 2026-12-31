@@ -405,16 +405,15 @@ void ChunkDecoder::AppendInput(absl::Span<const char> input) {
 }
 
 absl::StatusOr<size_t> ChunkDecoder::Read(absl::Span<char> output) {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      decoder_.read(output.size());
+  // `output` may be uninitialized; `ChunkFrameDecoder::read` only writes to it
+  // via `copy_from_slice` and never reads it or forwards it to APIs that assume
+  // initialization (UCG#414).
+  rs::Result<size_t, rs::Vec<uint8_t>> result =
+      decoder_.read(ToMutSlice(output));
   if (!result.has_value()) {
     return absl::InvalidArgumentError(ToStringView(result.err()));
   }
-  rs::Vec<uint8_t> decompressed = std::move(result).value();
-  if (!decompressed.empty()) {
-    std::memcpy(output.data(), decompressed.data(), decompressed.size());
-  }
-  return decompressed.size();
+  return std::move(result).value();
 }
 
 }  // namespace frame

@@ -10,3 +10,6 @@ doctest = false
 
 [dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "frame", "checked-decode"] }
+
+[dev-dependencies]
+googletest = "0.14"
