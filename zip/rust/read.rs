@@ -1123,10 +1123,68 @@ mod tests {
     use crate::{BufferedZipWriter, ZipErrorCode, ZipWriterFileOptions};
     use googletest::prelude::*;
     use std::collections::HashMap;
+    use std::hash::{BuildHasher, RandomState};
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicU64;
     use std::sync::LazyLock;
+
+    /// Returns the test temporary directory from non-empty `TEST_TMPDIR`,
+    /// falling back to `std::env::temp_dir()` for standalone OSS `cargo test`
+    /// runs.
+    fn test_temp_dir() -> PathBuf {
+        std::env::var_os("TEST_TMPDIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// RAII temporary zip file under [`test_temp_dir`] with a unique per-call
+    /// filename so parallel `cargo test` runs do not collide.
+    struct TempZipFile {
+        path: PathBuf,
+    }
+
+    impl TempZipFile {
+        fn new(name: &str, data: &[u8]) -> Self {
+            static PROCESS_NONCE: LazyLock<u64> =
+                LazyLock::new(|| RandomState::new().hash_one(std::process::id()));
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let dir = test_temp_dir();
+            let pid = std::process::id();
+            let nonce = *PROCESS_NONCE;
+            for _ in 0..16 {
+                let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = dir.join(format!("{name}_{pid}_{nonce:016x}_{seq}.zip"));
+                match File::create_new(&path) {
+                    Ok(mut file) => {
+                        let write_result = file.write_all(data);
+                        drop(file);
+                        let temp = Self { path };
+                        write_result.expect("write temporary zip fixture");
+                        return temp;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create temporary zip fixture {}: {err}", path.display()),
+                }
+            }
+            panic!("create temporary zip fixture for {name}: too many filename collisions");
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn path_bytes(&self) -> &[u8] {
+            self.path.to_str().expect("temporary path must be UTF-8").as_bytes()
+        }
+    }
+
+    impl Drop for TempZipFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 
     fn create_test_zip() -> Vec<u8> {
         let mut writer = BufferedZipWriter::new_from_data(&[], false).unwrap();
@@ -1138,21 +1196,16 @@ mod tests {
         writer.finish().unwrap()
     }
 
-    /// Writes `create_test_zip()` to a uniquely named file under the test's
-    /// temporary directory and returns the path.
-    fn create_test_zip_file(name: &str) -> String {
-        let dir = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
-        let path = format!("{}/{}.zip", dir, name);
-        let mut file = File::create(&path).unwrap();
-        file.write_all(create_test_zip().as_slice()).unwrap();
-        file.flush().unwrap();
-        path
+    /// Writes `create_test_zip()` to an RAII temporary file under
+    /// [`test_temp_dir`].
+    fn create_test_zip_file(name: &str) -> TempZipFile {
+        TempZipFile::new(name, &create_test_zip())
     }
 
     #[gtest]
     fn test_fs_archive_try_clone_reads_the_same_entries() {
-        let path = create_test_zip_file("try_clone_same_entries");
-        let archive = FsZipArchive::new_from_path(path.as_bytes()).unwrap();
+        let temp = create_test_zip_file("try_clone_same_entries");
+        let archive = FsZipArchive::new_from_path(temp.path_bytes()).unwrap();
         let mut clone = archive.try_clone().unwrap();
 
         expect_false!(clone.is_none());
@@ -1164,8 +1217,8 @@ mod tests {
 
     #[gtest]
     fn test_fs_archive_clones_have_independent_positions() {
-        let path = create_test_zip_file("try_clone_independent");
-        let mut archive = FsZipArchive::new_from_path(path.as_bytes()).unwrap();
+        let temp = create_test_zip_file("try_clone_independent");
+        let mut archive = FsZipArchive::new_from_path(temp.path_bytes()).unwrap();
         let mut clone = archive.try_clone().unwrap();
 
         // Each handle owns its own descriptor, so reading one entry to
@@ -1523,9 +1576,9 @@ mod tests {
 
     #[gtest]
     fn test_fs_archive_try_clone_reopen_failure() {
-        let path = create_test_zip_file("try_clone_reopen_failure");
-        let archive = FsZipArchive::new_from_path(path.as_bytes()).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        let temp = create_test_zip_file("try_clone_reopen_failure");
+        let archive = FsZipArchive::new_from_path(temp.path_bytes()).unwrap();
+        std::fs::remove_file(temp.path()).unwrap();
         expect_eq!(archive.try_clone().unwrap_err().code, ZipErrorCode::NotFound);
     }
 
@@ -1534,14 +1587,13 @@ mod tests {
     #[cfg(unix)]
     #[gtest]
     fn test_fs_archive_try_clone_detects_replaced_file() {
-        let path = create_test_zip_file("try_clone_replaced");
-        let archive = FsZipArchive::new_from_path(path.as_bytes()).unwrap();
+        let temp = create_test_zip_file("try_clone_replaced");
+        let archive = FsZipArchive::new_from_path(temp.path_bytes()).unwrap();
 
         // Replace the archive with a different file of the same contents (and
         // therefore the same length) via rename, as an atomic rewrite would.
-        let replacement = format!("{path}.new");
-        std::fs::write(&replacement, create_test_zip().as_slice()).unwrap();
-        std::fs::rename(&replacement, &path).unwrap();
+        let replacement = create_test_zip_file("try_clone_replaced_new");
+        std::fs::rename(replacement.path(), temp.path()).unwrap();
 
         let err = archive.try_clone().unwrap_err();
         expect_eq!(err.code, ZipErrorCode::FailedPrecondition);
@@ -1553,19 +1605,19 @@ mod tests {
 
     #[gtest]
     fn test_fs_archive_try_clone_detects_truncated_or_appended_file() {
-        let path = create_test_zip_file("try_clone_resized");
-        let archive = FsZipArchive::new_from_path(path.as_bytes()).unwrap();
+        let temp = create_test_zip_file("try_clone_resized");
+        let archive = FsZipArchive::new_from_path(temp.path_bytes()).unwrap();
 
         // Appending keeps the inode, so only the length gives it away.
         {
-            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut file = std::fs::OpenOptions::new().append(true).open(temp.path()).unwrap();
             file.write_all(b"trailing garbage").unwrap();
         }
         expect_eq!(archive.try_clone().unwrap_err().code, ZipErrorCode::FailedPrecondition);
 
         // Truncating in place likewise keeps the inode.
         {
-            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(temp.path()).unwrap();
             file.set_len(4).unwrap();
         }
         expect_eq!(archive.try_clone().unwrap_err().code, ZipErrorCode::FailedPrecondition);
@@ -1573,8 +1625,8 @@ mod tests {
 
     #[gtest]
     fn test_fs_archive_try_clone_of_clone() {
-        let path = create_test_zip_file("try_clone_of_clone");
-        let archive = FsZipArchive::new_from_path(path.as_bytes()).unwrap();
+        let temp = create_test_zip_file("try_clone_of_clone");
+        let archive = FsZipArchive::new_from_path(temp.path_bytes()).unwrap();
         let clone1 = archive.try_clone().unwrap();
         let mut clone2 = clone1.try_clone().unwrap();
 
@@ -1815,11 +1867,8 @@ mod tests {
     #[gtest]
     fn test_fs_stream_reader_is_poisoned_after_read_error() {
         let zip_data = create_zip_with_rejected_first_entry();
-        let path = std::env::temp_dir()
-            .join(format!("poisoned_stream_977770313_{}.zip", std::process::id()));
-        std::fs::write(&path, &zip_data).unwrap();
-        let mut reader =
-            FsZipStreamReader::new_from_path(path.to_str().unwrap().as_bytes()).unwrap();
+        let temp = TempZipFile::new("poisoned_stream", &zip_data);
+        let mut reader = FsZipStreamReader::new_from_path(temp.path_bytes()).unwrap();
         expect_eq!(
             reader.read_next_file().err().map(|e| e.code),
             Some(ZipErrorCode::FailedPrecondition)
@@ -1829,13 +1878,11 @@ mod tests {
             Some(ZipErrorCode::FailedPrecondition)
         );
         expect_false!(reader.is_finished());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[gtest]
     fn test_fs_open_propagates_not_found_and_validates_path() {
-        let dir = std::env::temp_dir();
-        let missing = dir.join(format!("nonexistent_zip_977770313_{}.zip", std::process::id()));
+        let missing = test_temp_dir().join(format!("nonexistent_zip_{}.zip", std::process::id()));
         let _ = std::fs::remove_file(&missing);
         let missing_bytes = missing.to_str().unwrap().as_bytes();
 
@@ -1911,36 +1958,6 @@ mod tests {
     /// Deflate64 (9), Zstd (93), PPMd (98), AES (99), and unknown (222).
     const UNSUPPORTED_COMPRESSION_METHOD_IDS: &[(u16, &str)] =
         &[(9, "Deflate64"), (93, "Zstd"), (98, "Ppmd"), (99, "Aes"), (222, "Unknown")];
-
-    /// RAII temporary zip file under non-empty `TEST_TMPDIR` (falling back to
-    /// `std::env::temp_dir()` for standalone OSS `cargo test` runs).
-    struct TempZipFile {
-        path: PathBuf,
-    }
-
-    impl TempZipFile {
-        fn new(name: &str, data: &[u8]) -> Self {
-            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::var_os("TEST_TMPDIR")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("{name}_{}_{seq}.zip", std::process::id()));
-            std::fs::write(&path, data).expect("write temporary zip fixture");
-            Self { path }
-        }
-
-        fn path_bytes(&self) -> &[u8] {
-            self.path.to_str().expect("temporary path must be UTF-8").as_bytes()
-        }
-    }
-
-    impl Drop for TempZipFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
 
     /// Patches the compression method of entry 0 in both the local file header
     /// (offset 8..10) and the first central directory header (offset +10..+12).
