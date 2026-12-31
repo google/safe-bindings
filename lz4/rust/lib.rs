@@ -5,5 +5,8 @@
 //!
 //! WARNING: This crate should never be used from Rust. Use lz4_flex directly.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
 pub mod block;
+#[cfg(feature = "std")]
 pub mod frame;

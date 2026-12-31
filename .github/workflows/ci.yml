@@ -90,6 +90,10 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=ignore
 
+      - name: Check lz4 builds as no_std
+        if: matrix.binding == 'lz4'
+        run: cargo check --manifest-path lz4/rust/Cargo.toml --no-default-features
+
       - name: Build and test lzma with lzip enabled
         if: matrix.binding == 'lzma'
         run: |

@@ -86,21 +86,25 @@ pub fn compress_into_with_dict(
     lz4_flex::block::compress_into_with_dict(input, output, dict_data).map_err(map_compress_error)
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn compress_prepend_size(input: &[u8]) -> Vec<u8> {
     lz4_flex::block::compress_prepend_size(input)
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn compress(input: &[u8]) -> Vec<u8> {
     lz4_flex::block::compress(input)
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn compress_with_dict(input: &[u8], ext_dict: &[u8]) -> Vec<u8> {
     lz4_flex::block::compress_with_dict(input, ext_dict)
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn compress_prepend_size_with_dict(input: &[u8], ext_dict: &[u8]) -> Vec<u8> {
     lz4_flex::block::compress_prepend_size_with_dict(input, ext_dict)
@@ -123,6 +127,7 @@ pub fn decompress_into_with_dict(
         .map_err(map_decompress_error)
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn decompress_with_dict(
     input: &[u8],
@@ -135,6 +140,7 @@ pub fn decompress_with_dict(
     }
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn decompress_size_prepended(input: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
     match lz4_flex::block::decompress_size_prepended(input) {
@@ -143,6 +149,7 @@ pub fn decompress_size_prepended(input: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
     }
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn decompress(input: &[u8], min_uncompressed_size: usize) -> Result<Vec<u8>, Vec<u8>> {
     match lz4_flex::block::decompress(input, min_uncompressed_size) {
@@ -151,6 +158,7 @@ pub fn decompress(input: &[u8], min_uncompressed_size: usize) -> Result<Vec<u8>,
     }
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub fn decompress_size_prepended_with_dict(
     input: &[u8],
