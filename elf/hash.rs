@@ -239,9 +239,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn testdata_path(filename: &str) -> PathBuf {
+        // OSS `cargo test` (including CTest invocations with `--manifest-path`
+        // from an out-of-tree build directory): resolve relative to `elf/`.
         if let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
             PathBuf::from(manifest_dir).join("testdata").join(filename)
         } else {
+            // Direct test-binary execution from `elf/` without Cargo.
             PathBuf::from("testdata").join(filename)
         }
     }
