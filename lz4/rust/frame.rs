@@ -10,7 +10,8 @@ use lz4_flex::frame::{
     FrameDecoder as InnerFrameDecoder, FrameEncoder as InnerFrameEncoder,
     FrameInfo as InnerFrameInfo,
 };
-use std::io::{Cursor, Read, Write};
+use std::io::{self, BufRead, Cursor, Read, Write};
+use std::ops::RangeInclusive;
 use std::option::Option;
 
 // Wrappers for lz4_flex's src/frame/header.rs.
@@ -486,6 +487,455 @@ impl Default for ChunkFrameDecoder {
     }
 }
 
+const LZ4F_MAGIC_NUMBER: u32 = 0x184d_2204;
+const LZ4F_SKIPPABLE_MAGIC_RANGE: RangeInclusive<u32> = 0x184d_2a50..=0x184d_2a5f;
+const MIN_FRAME_HEADER_SIZE: usize = 7;
+const SKIPPABLE_HEADER_SIZE: usize = 8;
+const BLOCK_HEADER_SIZE: usize = 4;
+const CHECKSUM_SIZE: usize = 4;
+const BLOCK_SIZE_MASK: u32 = 0x7fff_ffff;
+const FLG_DICT_ID: u8 = 1 << 0;
+const FLG_RESERVED: u8 = 1 << 1;
+const FLG_CONTENT_CHECKSUM: u8 = 1 << 2;
+const FLG_CONTENT_SIZE: u8 = 1 << 3;
+const FLG_BLOCK_CHECKSUMS: u8 = 1 << 4;
+const FLG_VERSION_MASK: u8 = 0b1100_0000;
+const FLG_SUPPORTED_VERSION: u8 = 0b0100_0000;
+const BD_BLOCK_SIZE_MASK: u8 = 0b0111_0000;
+const BD_BLOCK_SIZE_SHIFT: u8 = 4;
+// Largest non-error return hint; values above this are treated as errors by `is_error`.
+const MAX_NON_ERROR_HINT: usize = usize::MAX - 1000;
+const ERROR_CODE_GENERIC: usize = usize::MAX - 1;
+
+fn clamp_hint(remaining: u64) -> usize {
+    usize::try_from(remaining).unwrap_or(MAX_NON_ERROR_HINT).clamp(1, MAX_NON_ERROR_HINT)
+}
+
+/// A single-unit in-memory reader that returns `ErrorKind::WouldBlock` once drained.
+///
+/// `lz4_flex::frame::FrameDecoder` treats `Ok(0)` as end-of-stream and attempts to read
+/// the next block header immediately after parsing a frame header (and after zero-byte
+/// blocks when looping). Returning `WouldBlock` keeps "waiting for the next framing unit"
+/// distinct from end-of-stream or malformed input.
+#[derive(Default)]
+struct UnitReader {
+    cursor: Cursor<Vec<u8>>,
+}
+
+impl UnitReader {
+    fn is_drained(&self) -> bool {
+        self.cursor.position() >= self.cursor.get_ref().len() as u64
+    }
+
+    fn swap_in(&mut self, staging: &mut Vec<u8>) {
+        debug_assert!(self.is_drained(), "previous framing unit must be consumed before loading");
+        self.cursor.get_mut().clear();
+        std::mem::swap(self.cursor.get_mut(), staging);
+        self.cursor.set_position(0);
+    }
+
+    fn swap_out_cleared(&mut self, staging: &mut Vec<u8>) {
+        self.cursor.get_mut().clear();
+        self.cursor.set_position(0);
+        std::mem::swap(self.cursor.get_mut(), staging);
+    }
+}
+
+impl Read for UnitReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.is_drained() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.cursor.read(buf)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputSpace {
+    Available,
+    Full,
+}
+
+#[derive(Clone, Copy)]
+struct FrameParams {
+    max_block_size: usize,
+    block_checksums: bool,
+    content_checksum: bool,
+}
+
+#[derive(Clone, Copy)]
+enum FrameState {
+    ExpectHeader,
+    InSkippable { remaining: u64 },
+    ExpectBlockHeader(FrameParams),
+    InBlock { target_len: usize, params: FrameParams },
+    ExpectContentChecksum,
+    Failed,
+}
+
+enum StepOutcome {
+    NeedMore(usize),
+    Progressed,
+    FrameComplete,
+}
+
+/// Incremental LZ4 frame decoder that feeds one complete framing unit at a time into
+/// `lz4_flex::frame::FrameDecoder`.
+///
+/// Only bytes belonging to the current framing unit are copied from the caller's input
+/// slice, so `consumed_src` never exceeds `src.len()`, trailing bytes after a frame are
+/// never buffered, and staged input stays bounded by a single block.
+struct IncrementalFrameDecoder {
+    decoder: InnerFrameDecoder<UnitReader>,
+    staging: Vec<u8>,
+    state: FrameState,
+    has_buffered_output: bool,
+}
+
+impl IncrementalFrameDecoder {
+    fn new() -> Self {
+        Self {
+            decoder: InnerFrameDecoder::new(UnitReader::default()),
+            staging: Vec::new(),
+            state: FrameState::ExpectHeader,
+            has_buffered_output: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(self.state, FrameState::Failed)
+    }
+
+    fn decompress(&mut self, src: &[u8], dst_capacity: usize) -> Result<DecompressResult, Vec<u8>> {
+        if self.is_failed() {
+            return Err(b"Decompression context is in an error state; call reset".to_vec());
+        }
+        match self.decompress_inner(src, dst_capacity) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.reset();
+                self.state = FrameState::Failed;
+                Err(err)
+            }
+        }
+    }
+
+    fn decompress_inner(
+        &mut self,
+        src: &[u8],
+        dst_capacity: usize,
+    ) -> Result<DecompressResult, Vec<u8>> {
+        let mut src_offset = 0;
+        let mut output = Vec::new();
+        loop {
+            // Drain decoded bytes before pulling further input so callers can flush
+            // with an empty `src` and so the next block or EndMark is not consumed
+            // while buffered output remains.
+            if self.has_buffered_output {
+                if output.len() == dst_capacity {
+                    return Ok(DecompressResult {
+                        consumed_src: src_offset,
+                        output,
+                        ret_hint: self.next_hint(),
+                    });
+                }
+                let remaining_dst = dst_capacity - output.len();
+                let to_copy = {
+                    let buf = self.decoder.fill_buf().map_err(|e| e.to_string().into_bytes())?;
+                    let n = buf.len().min(remaining_dst);
+                    self.has_buffered_output = n < buf.len();
+                    output.extend_from_slice(&buf[..n]);
+                    n
+                };
+                self.decoder.consume(to_copy);
+                continue;
+            }
+
+            let output_space = if output.len() < dst_capacity {
+                OutputSpace::Available
+            } else {
+                OutputSpace::Full
+            };
+            let outcome = match self.state {
+                FrameState::ExpectHeader => self.step_expect_header(src, &mut src_offset)?,
+                FrameState::InSkippable { remaining } => {
+                    self.step_in_skippable(src, &mut src_offset, remaining)
+                }
+                FrameState::ExpectBlockHeader(params) => {
+                    self.step_expect_block_header(src, &mut src_offset, params)?
+                }
+                FrameState::InBlock { target_len, params } => {
+                    self.step_in_block(src, &mut src_offset, target_len, params, output_space)?
+                }
+                FrameState::ExpectContentChecksum => {
+                    let footer_len = BLOCK_HEADER_SIZE + CHECKSUM_SIZE;
+                    if !self.fill_staging(src, &mut src_offset, footer_len) {
+                        StepOutcome::NeedMore(footer_len - self.staging.len())
+                    } else {
+                        self.finish_frame_footer()?
+                    }
+                }
+                FrameState::Failed => {
+                    return Err(b"Decompression context is in an error state; call reset".to_vec());
+                }
+            };
+
+            match outcome {
+                StepOutcome::Progressed => {}
+                StepOutcome::NeedMore(hint) => {
+                    return Ok(DecompressResult {
+                        consumed_src: src_offset,
+                        output,
+                        ret_hint: clamp_hint(hint as u64),
+                    });
+                }
+                StepOutcome::FrameComplete => {
+                    return Ok(DecompressResult { consumed_src: src_offset, output, ret_hint: 0 });
+                }
+            }
+        }
+    }
+
+    fn fill_staging(&mut self, src: &[u8], src_offset: &mut usize, target_len: usize) -> bool {
+        if self.staging.len() < target_len {
+            let needed = target_len - self.staging.len();
+            let available = src.len() - *src_offset;
+            let to_copy = needed.min(available);
+            self.staging.extend_from_slice(&src[*src_offset..*src_offset + to_copy]);
+            *src_offset += to_copy;
+        }
+        self.staging.len() >= target_len
+    }
+
+    fn step_expect_header(
+        &mut self,
+        src: &[u8],
+        src_offset: &mut usize,
+    ) -> Result<StepOutcome, Vec<u8>> {
+        // Wait for the 7-byte minimum header before inspecting the magic number,
+        // matching C `LZ4F_decompress`. Skippable headers are 8 bytes, so staging
+        // 7 bytes never reads past a frame boundary.
+        if !self.fill_staging(src, src_offset, MIN_FRAME_HEADER_SIZE) {
+            return Ok(StepOutcome::NeedMore(MIN_FRAME_HEADER_SIZE - self.staging.len()));
+        }
+        let magic = u32::from_le_bytes([
+            self.staging[0],
+            self.staging[1],
+            self.staging[2],
+            self.staging[3],
+        ]);
+        if LZ4F_SKIPPABLE_MAGIC_RANGE.contains(&magic) {
+            if !self.fill_staging(src, src_offset, SKIPPABLE_HEADER_SIZE) {
+                return Ok(StepOutcome::NeedMore(SKIPPABLE_HEADER_SIZE - self.staging.len()));
+            }
+            let skip_len = u64::from(u32::from_le_bytes([
+                self.staging[4],
+                self.staging[5],
+                self.staging[6],
+                self.staging[7],
+            ]));
+            self.staging.clear();
+            if skip_len == 0 {
+                self.reset();
+                return Ok(StepOutcome::FrameComplete);
+            }
+            self.state = FrameState::InSkippable { remaining: skip_len };
+            return Ok(StepOutcome::Progressed);
+        }
+        if magic != LZ4F_MAGIC_NUMBER {
+            return Err(b"Invalid magic number".to_vec());
+        }
+
+        let flags = self.staging[4];
+        let block_descriptor = self.staging[5];
+        if flags & FLG_VERSION_MASK != FLG_SUPPORTED_VERSION {
+            return Err(b"Unsupported frame version".to_vec());
+        }
+        if flags & FLG_RESERVED != 0 || block_descriptor & !BD_BLOCK_SIZE_MASK != 0 {
+            return Err(b"Reserved header bits set".to_vec());
+        }
+        let max_block_size = match (block_descriptor & BD_BLOCK_SIZE_MASK) >> BD_BLOCK_SIZE_SHIFT {
+            4 => 64 * 1024,
+            5 => 256 * 1024,
+            6 => 1024 * 1024,
+            7 => 4 * 1024 * 1024,
+            _ => return Err(b"Unsupported block size".to_vec()),
+        };
+
+        let mut header_size = MIN_FRAME_HEADER_SIZE;
+        if flags & FLG_CONTENT_SIZE != 0 {
+            header_size += 8;
+        }
+        if flags & FLG_DICT_ID != 0 {
+            header_size += 4;
+        }
+        if !self.fill_staging(src, src_offset, header_size) {
+            return Ok(StepOutcome::NeedMore(header_size - self.staging.len()));
+        }
+
+        // Feed the complete header so `lz4_flex` validates the header checksum and
+        // rejects unsupported dictionary IDs before any block data arrives.
+        self.decoder.get_mut().swap_in(&mut self.staging);
+        let fill_result = match self.decoder.fill_buf() {
+            Ok(buf) => Ok(buf.is_empty()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(true),
+            Err(err) => Err(err.to_string().into_bytes()),
+        };
+        let drained = self.decoder.get_ref().is_drained();
+        self.decoder.get_mut().swap_out_cleared(&mut self.staging);
+        if !fill_result? || !drained {
+            return Err(b"Incomplete frame header".to_vec());
+        }
+
+        self.state = FrameState::ExpectBlockHeader(FrameParams {
+            max_block_size,
+            block_checksums: flags & FLG_BLOCK_CHECKSUMS != 0,
+            content_checksum: flags & FLG_CONTENT_CHECKSUM != 0,
+        });
+        Ok(StepOutcome::Progressed)
+    }
+
+    fn step_in_skippable(
+        &mut self,
+        src: &[u8],
+        src_offset: &mut usize,
+        remaining: u64,
+    ) -> StepOutcome {
+        let available = src.len() - *src_offset;
+        let to_skip = usize::try_from(remaining).unwrap_or(usize::MAX).min(available);
+        *src_offset += to_skip;
+        let new_remaining = remaining - (to_skip as u64);
+        if new_remaining == 0 {
+            self.reset();
+            return StepOutcome::FrameComplete;
+        }
+        self.state = FrameState::InSkippable { remaining: new_remaining };
+        StepOutcome::NeedMore(clamp_hint(new_remaining))
+    }
+
+    fn step_expect_block_header(
+        &mut self,
+        src: &[u8],
+        src_offset: &mut usize,
+        params: FrameParams,
+    ) -> Result<StepOutcome, Vec<u8>> {
+        if !self.fill_staging(src, src_offset, BLOCK_HEADER_SIZE) {
+            return Ok(StepOutcome::NeedMore(BLOCK_HEADER_SIZE - self.staging.len()));
+        }
+        let block_header = u32::from_le_bytes([
+            self.staging[0],
+            self.staging[1],
+            self.staging[2],
+            self.staging[3],
+        ]);
+        if block_header == 0 {
+            if params.content_checksum {
+                self.state = FrameState::ExpectContentChecksum;
+                return Ok(StepOutcome::Progressed);
+            }
+            return self.finish_frame_footer();
+        }
+        let block_size = usize::try_from(block_header & BLOCK_SIZE_MASK)
+            .map_err(|_| b"Block size exceeds frame maximum".to_vec())?;
+        if block_size > params.max_block_size {
+            return Err(b"Block size exceeds frame maximum".to_vec());
+        }
+        let checksum_len = if params.block_checksums { CHECKSUM_SIZE } else { 0 };
+        let target_len = BLOCK_HEADER_SIZE
+            .checked_add(block_size)
+            .and_then(|len| len.checked_add(checksum_len))
+            .ok_or_else(|| b"Block size exceeds frame maximum".to_vec())?;
+        self.state = FrameState::InBlock { target_len, params };
+        Ok(StepOutcome::Progressed)
+    }
+
+    fn step_in_block(
+        &mut self,
+        src: &[u8],
+        src_offset: &mut usize,
+        target_len: usize,
+        params: FrameParams,
+        output_space: OutputSpace,
+    ) -> Result<StepOutcome, Vec<u8>> {
+        let overhead = BLOCK_HEADER_SIZE + if params.block_checksums { CHECKSUM_SIZE } else { 0 };
+        let has_payload = target_len > overhead;
+        if has_payload && output_space == OutputSpace::Full {
+            return Ok(StepOutcome::NeedMore(clamp_hint((target_len - self.staging.len()) as u64)));
+        }
+        if !self.fill_staging(src, src_offset, target_len) {
+            return Ok(StepOutcome::NeedMore(clamp_hint((target_len - self.staging.len()) as u64)));
+        }
+
+        self.decoder.get_mut().swap_in(&mut self.staging);
+        let fill_result = match self.decoder.fill_buf() {
+            Ok(buf) => Ok(!buf.is_empty()),
+            // A zero-byte block produces no output; if `lz4_flex` immediately probes
+            // for the next block header, `UnitReader` returns `WouldBlock`.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(err) => Err(err.to_string().into_bytes()),
+        };
+        let drained = self.decoder.get_ref().is_drained();
+        self.decoder.get_mut().swap_out_cleared(&mut self.staging);
+        let has_output = fill_result?;
+        if !drained {
+            return Err(b"Unexpected trailing bytes in block".to_vec());
+        }
+        self.has_buffered_output = has_output;
+        self.state = FrameState::ExpectBlockHeader(params);
+        Ok(StepOutcome::Progressed)
+    }
+
+    fn finish_frame_footer(&mut self) -> Result<StepOutcome, Vec<u8>> {
+        self.decoder.get_mut().swap_in(&mut self.staging);
+        let fill_result = match self.decoder.fill_buf() {
+            Ok(buf) => Ok(buf.is_empty()),
+            Err(err) => Err(err.to_string().into_bytes()),
+        };
+        let drained = self.decoder.get_ref().is_drained();
+        self.decoder.get_mut().swap_out_cleared(&mut self.staging);
+        if !fill_result? || !drained {
+            return Err(b"Unexpected data while finishing frame".to_vec());
+        }
+        // Replace the inner decoder so a subsequent frame with a smaller block size
+        // or different block mode starts with freshly sized internal buffers.
+        self.reset();
+        Ok(StepOutcome::FrameComplete)
+    }
+
+    fn next_hint(&self) -> usize {
+        let remaining = match self.state {
+            FrameState::ExpectHeader => {
+                MIN_FRAME_HEADER_SIZE.saturating_sub(self.staging.len()) as u64
+            }
+            FrameState::InSkippable { remaining } => remaining,
+            FrameState::ExpectBlockHeader(_) => {
+                BLOCK_HEADER_SIZE.saturating_sub(self.staging.len()) as u64
+            }
+            FrameState::InBlock { target_len, .. } => {
+                target_len.saturating_sub(self.staging.len()) as u64
+            }
+            FrameState::ExpectContentChecksum => {
+                (BLOCK_HEADER_SIZE + CHECKSUM_SIZE).saturating_sub(self.staging.len()) as u64
+            }
+            FrameState::Failed => 1,
+        };
+        clamp_hint(remaining)
+    }
+}
+
+impl Default for IncrementalFrameDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct DecompressResult {
     pub consumed_src: usize,
@@ -494,80 +944,26 @@ pub struct DecompressResult {
 }
 
 pub struct FrameDecoder {
-    decoder: InnerFrameDecoder<Cursor<Vec<u8>>>,
+    inner: IncrementalFrameDecoder,
 }
 
 impl FrameDecoder {
     pub fn new() -> Self {
-        Self { decoder: InnerFrameDecoder::new(Cursor::new(Vec::new())) }
+        Self { inner: IncrementalFrameDecoder::new() }
     }
 
     pub fn reset(&mut self) {
-        self.decoder = InnerFrameDecoder::new(Cursor::new(Vec::new()));
+        self.inner.reset();
     }
 
     pub fn decompress(&mut self, src: &[u8], dst_capacity: usize) -> DecompressResult {
-        let cur_len = self.decoder.get_ref().get_ref().len();
-        let cur_pos = self.decoder.get_ref().position() as usize;
-        let remaining = cur_len - cur_pos;
-        if src.len() > remaining {
-            self.decoder.get_mut().get_mut().extend_from_slice(&src[remaining..]);
-        }
-
-        let pos_before = self.decoder.get_ref().position() as usize;
-        let mut dst = vec![0u8; dst_capacity];
-        let mut total_written = 0;
-        loop {
-            let pos_now = self.decoder.get_ref().position() as usize;
-            let buf_len = self.decoder.get_ref().get_ref().len();
-            if pos_now >= buf_len {
-                let consumed_src = pos_now - pos_before;
-                dst.truncate(total_written);
-                return DecompressResult {
-                    consumed_src,
-                    output: dst,
-                    ret_hint: if total_written == 0 { 0 } else { 1 },
-                };
-            }
-            if total_written >= dst.len() {
-                let consumed_src = pos_now - pos_before;
-                dst.truncate(total_written);
-                return DecompressResult { consumed_src, output: dst, ret_hint: 1 };
-            }
-
-            match self.decoder.read(&mut dst[total_written..]) {
-                Ok(0) => {
-                    let pos_after = self.decoder.get_ref().position() as usize;
-                    let consumed_src = pos_after - pos_before;
-                    dst.truncate(total_written);
-                    return DecompressResult { consumed_src, output: dst, ret_hint: 0 };
-                }
-                Ok(n) => {
-                    total_written += n;
-                }
-                Err(err) => {
-                    if let Some(InnerError::SkippableFrame(len)) =
-                        err.get_ref().and_then(|e| e.downcast_ref::<InnerError>())
-                    {
-                        let cursor = self.decoder.get_mut();
-                        let new_pos = cursor.position() + (*len as u64);
-                        if new_pos > cursor.get_ref().len() as u64 {
-                            return DecompressResult {
-                                consumed_src: 0,
-                                output: Vec::new(),
-                                ret_hint: usize::MAX - 1,
-                            };
-                        }
-                        cursor.set_position(new_pos);
-                        continue;
-                    }
-                    return DecompressResult {
-                        consumed_src: 0,
-                        output: Vec::new(),
-                        ret_hint: usize::MAX - 1,
-                    };
-                }
-            }
+        match self.inner.decompress(src, dst_capacity) {
+            Ok(result) => result,
+            Err(_) => DecompressResult {
+                consumed_src: 0,
+                output: Vec::new(),
+                ret_hint: ERROR_CODE_GENERIC,
+            },
         }
     }
 }
@@ -653,7 +1049,7 @@ pub fn header_size(src: &[u8]) -> usize {
 }
 
 pub fn is_error(code: usize) -> bool {
-    code > usize::MAX - 1000
+    code > MAX_NON_ERROR_HINT
 }
 
 pub fn compression_level_max() -> i32 {
