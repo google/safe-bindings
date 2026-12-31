@@ -540,6 +540,12 @@ struct QuickReader::GeneralRef {
 // an ASCII-compatible encoding (so, e.g., UTF-16 will not work).
 std::optional<std::string> GetXmlEncoding(absl::string_view xml);
 
+// Returns the length of the longest prefix of `xml` that is valid UTF-8 and
+// only has characters that XML 1.0 allows
+// (https://www.w3.org/TR/xml/#charsets), i.e. the offset of the first byte for
+// which `QuickReader` would reject `xml`, or `xml.size()` if there is none.
+size_t SpanValidXmlChars(absl::string_view xml);
+
 // Provides a human-readable description of the event for debugging/logging. It
 // may call some methods on `event` that may trigger string copies of the
 // associated portions of the XML document. Those copies are cached, which is

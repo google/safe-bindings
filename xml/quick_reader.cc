@@ -382,6 +382,10 @@ std::optional<std::string> GetXmlEncoding(absl::string_view xml) {
   return std::string(StringViewFromVecU8(*encoding));
 }
 
+size_t SpanValidXmlChars(absl::string_view xml) {
+  return rust::span_valid_xml_chars(xml);
+}
+
 std::string DescribeEvent(QuickReader::Event& event) {
   auto visitor = absl::Overload{
       [](const QuickReader::Eof&) -> std::string { return "Eof"; },
