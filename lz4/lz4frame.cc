@@ -119,17 +119,21 @@ size_t LZ4F_decompress(LZ4F_dctx* dctx, void* dstBuffer, size_t* dstSizePtr,
   size_t src_len = *srcSizePtr;
   size_t dst_len = *dstSizePtr;
 
-  if (src_len == 0 || dst_len == 0) {
-    *srcSizePtr = 0;
-    *dstSizePtr = 0;
-    return 1;
-  }
-  if (dstBuffer == nullptr || srcBuffer == nullptr) {
+  if ((dst_len > 0 && dstBuffer == nullptr) ||
+      (src_len > 0 && srcBuffer == nullptr)) {
     return static_cast<size_t>(-1);
   }
 
+  // Pass a non-null address when `src_len == 0` so callers can drain buffered
+  // output with a null `srcBuffer` without forming a null Rust slice.
+  static constexpr uint8_t kEmpty = 0;
+  const void* safe_src = srcBuffer;
+  if (src_len == 0) {
+    safe_src = &kEmpty;
+  }
+
   DecompressResult res =
-      dctx->decoder.decompress(ToConstSlice(srcBuffer, src_len), dst_len);
+      dctx->decoder.decompress(ToConstSlice(safe_src, src_len), dst_len);
   if (rust::frame::is_error(res.ret_hint)) {
     return res.ret_hint;
   }
