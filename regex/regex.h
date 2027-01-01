@@ -951,6 +951,16 @@ int GlobalReplace(std::string* str, const Regex& regex,
 int GlobalReplace(std::string* str, absl::string_view pattern,
                   absl::string_view rewrite);
 
+// Escapes all regular expression metacharacters in `text` so that the returned
+// string can be safely used as a literal in a regular expression (equivalent to
+// Rust's `regex::escape`).
+//
+// Unlike `RE2::QuoteMeta`, this only escapes regex metacharacters (not `<` or
+// `>`, which are word boundaries when escaped without `re2_compatibility`).
+// Whitespace is not escaped, so the returned pattern may not match literally
+// when `Options::verbose` (or `(?x)`) is enabled.
+std::string Escape(absl::string_view text);
+
 namespace internal {
 
 // Implementation of ParseNumeric. It must be after Match is fully defined.
