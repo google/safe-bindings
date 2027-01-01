@@ -10,7 +10,7 @@ use lz4_flex::frame::{
     FrameDecoder as InnerFrameDecoder, FrameEncoder as InnerFrameEncoder,
     FrameInfo as InnerFrameInfo,
 };
-use std::io::{Cursor, Read, Write};
+use std::io::{BufRead, Cursor, Read, Write};
 use std::option::Option;
 
 // Wrappers for lz4_flex's src/frame/header.rs.
@@ -232,41 +232,36 @@ impl Default for MemFrameEncoder {
 
 // Wrappers for lz4_flex's src/frame/decompress.rs.
 
-/// A Crubit-friendly monomorphized version of FrameDecoder that decompresses data from a memory
-/// buffer, represented by a `Cursor<&[u8]>`. Refer to
+/// A Crubit-friendly monomorphized version of FrameDecoder that decompresses data from an owned
+/// memory buffer, represented by a `Cursor<Vec<u8>>`. Refer to
 /// lz4_flex's src/frame/decompress.rs for the API documentation.
-pub struct MemFrameDecoder<'a> {
-    decoder: InnerFrameDecoder<Cursor<&'a [u8]>>,
+pub struct MemFrameDecoder {
+    decoder: InnerFrameDecoder<Cursor<Vec<u8>>>,
 }
 
-impl<'a> MemFrameDecoder<'a> {
-    pub fn new(buf: &'a [u8]) -> Self {
-        Self { decoder: InnerFrameDecoder::new(Cursor::new(buf)) }
+impl MemFrameDecoder {
+    pub fn new(buf: &[u8]) -> Self {
+        Self { decoder: InnerFrameDecoder::new(Cursor::new(buf.to_vec())) }
     }
 
-    pub fn get_ref(&self) -> &Cursor<&'a [u8]> {
-        self.decoder.get_ref()
-    }
-
-    pub fn get_mut(&mut self) -> &mut Cursor<&'a [u8]> {
-        self.decoder.get_mut()
-    }
-
-    pub fn into_inner(self) -> Cursor<&'a [u8]> {
-        self.decoder.into_inner()
-    }
-
+    /// Decompresses available bytes into `buf` without reading `buf` or passing it to
+    /// `std::io::Read::read` (C++ callers may pass uninitialized storage; UCG#414).
     pub fn read(&mut self, buf: &mut [u8]) -> Result<u64, Vec<u8>> {
         loop {
-            match self.decoder.read(buf) {
-                Ok(0) => {
+            match self.decoder.fill_buf() {
+                Ok([]) => {
                     let cursor = self.decoder.get_ref();
                     if !buf.is_empty() && (cursor.position() as usize) < cursor.get_ref().len() {
                         continue;
                     }
                     return Ok(0);
                 }
-                Ok(n) => return Ok(n as u64),
+                Ok(available) => {
+                    let read_len = available.len().min(buf.len());
+                    buf[..read_len].copy_from_slice(&available[..read_len]);
+                    self.decoder.consume(read_len);
+                    return Ok(read_len as u64);
+                }
                 Err(err) => {
                     if let Some(InnerError::SkippableFrame(len)) =
                         err.get_ref().and_then(|e| e.downcast_ref::<InnerError>())
@@ -337,26 +332,38 @@ impl UserMemFrameEncoder {
         self.encoder.frame_info().into()
     }
 
-    pub fn write(&mut self, input: &[u8], output_capacity: usize) -> Result<Vec<u8>, Vec<u8>> {
-        if let Err(e) = self.encoder.write_all(input) {
-            return Err(e.to_string().into_bytes());
-        }
-        let buf = self.encoder.get_mut();
-        if buf.len() > output_capacity {
-            return Err(b"Output buffer too small".to_vec());
-        }
-        Ok(std::mem::take(buf))
+    /// Compresses `input` into the encoder's internal output buffer without taking an output
+    /// slice. Pair with [`Self::drain_into`] so C++ callers can safely pass overlapping input and
+    /// output buffers in separate FFI calls.
+    pub fn write(&mut self, input: &[u8]) -> Result<(), Vec<u8>> {
+        self.encoder.write_all(input).map_err(|e| e.to_string().into_bytes())
     }
 
-    pub fn finish(self, output_capacity: usize) -> Result<Vec<u8>, Vec<u8>> {
-        let buf = match self.encoder.finish() {
-            Ok(buf) => buf,
-            Err(e) => return Err(e.to_string().into_bytes()),
-        };
-        if buf.len() > output_capacity {
+    /// Copies buffered compressed bytes into `output` without reading `output` (C++ callers may
+    /// pass uninitialized storage; UCG#414), clearing the internal buffer while retaining its
+    /// capacity for reuse. Leaves `output` and the buffered bytes unchanged if `output` is too
+    /// small.
+    pub fn drain_into(&mut self, output: &mut [u8]) -> Result<usize, Vec<u8>> {
+        let buf = self.encoder.get_mut();
+        if buf.len() > output.len() {
             return Err(b"Output buffer too small".to_vec());
         }
-        Ok(buf)
+        let written = buf.len();
+        output[..written].copy_from_slice(buf);
+        buf.clear();
+        Ok(written)
+    }
+
+    /// Finishes the frame and writes remaining bytes into `output` without reading `output`
+    /// (C++ callers may pass uninitialized storage; UCG#414).
+    pub fn finish(self, output: &mut [u8]) -> Result<usize, Vec<u8>> {
+        let buf = self.encoder.finish().map_err(|e| e.to_string().into_bytes())?;
+        if buf.len() > output.len() {
+            return Err(b"Output buffer too small".to_vec());
+        }
+        let written = buf.len();
+        output[..written].copy_from_slice(&buf);
+        Ok(written)
     }
 }
 
@@ -578,24 +585,73 @@ impl Default for FrameDecoder {
     }
 }
 
-pub fn compress_frame_bound(src_size: usize) -> usize {
-    let block_size: usize = 64 * 1024;
+/// Returns the maximum possible output size for frame compression of `input_size` bytes with the
+/// given framing parameters, saturating at `usize::MAX` on overflow.
+pub fn maximum_output_size(
+    input_size: usize,
+    block_size: BlockSize,
+    block_checksums: bool,
+    content_checksum: bool,
+) -> usize {
+    let block_size: usize = match block_size {
+        BlockSize::Auto | BlockSize::Max64KB => 64 * 1024,
+        BlockSize::Max256KB => 256 * 1024,
+        BlockSize::Max1MB => 1024 * 1024,
+        BlockSize::Max4MB => 4 * 1024 * 1024,
+        BlockSize::Max8MB => 8 * 1024 * 1024,
+    };
+
+    // Max header size: Magic (4) + FLG/BD (2) + ContentSize (8) + DictID (4) + HC (1) = 19 bytes.
     let header_size: usize = 19;
-    let block_header_size: usize = 8;
-    let footer_size: usize = 8;
-    let nb_blocks = src_size.div_ceil(block_size) + 1;
-    let overhead = header_size + nb_blocks * block_header_size + block_size + footer_size;
-    src_size.saturating_add(overhead)
+
+    // Every block has a 4-byte header, plus optional 4-byte checksum.
+    let block_header_size: usize = 4 + if block_checksums { 4 } else { 0 };
+
+    // Calculate worst-case overhead without intermediate `usize` wraparound.
+    // In the worst case, already buffered data could be `block_size - 1`, so up to
+    // `ceil(input_size / block_size)` blocks plus one full buffered block.
+    let nb_blocks = input_size.div_ceil(block_size).saturating_add(1);
+
+    // Footer: EndMark (4) + optional ContentChecksum (4).
+    let footer_size: usize = 4 + if content_checksum { 4 } else { 0 };
+
+    let overhead = header_size
+        .saturating_add(nb_blocks.saturating_mul(block_header_size))
+        .saturating_add(block_size)
+        .saturating_add(footer_size);
+    input_size.saturating_add(overhead)
+}
+
+pub fn compress_frame_bound(src_size: usize) -> usize {
+    maximum_output_size(src_size, BlockSize::Max64KB, true, true)
+}
+
+/// Holds a finished compressed LZ4 frame so C++ callers can copy it into a destination buffer in a
+/// separate FFI call without aliasing `src` and `dst` or moving the encoder across FFI.
+pub struct CompressedFrame {
+    data: Vec<u8>,
+}
+
+impl CompressedFrame {
+    /// Copies the finished frame into `output` without reading `output` (C++ callers may pass
+    /// uninitialized storage; UCG#414).
+    pub fn copy_into(&self, output: &mut [u8]) -> Result<usize, Vec<u8>> {
+        if self.data.len() > output.len() {
+            return Err(b"Output buffer too small".to_vec());
+        }
+        let written = self.data.len();
+        output[..written].copy_from_slice(&self.data);
+        Ok(written)
+    }
 }
 
 pub fn compress_frame(
     input: &[u8],
-    dst_capacity: usize,
     block_size_id: u32,
     block_mode: u32,
     block_checksums: bool,
     content_checksum: bool,
-) -> Result<Vec<u8>, Vec<u8>> {
+) -> Result<CompressedFrame, Vec<u8>> {
     let block_size = match block_size_id {
         4 => BlockSize::Max64KB,
         5 => BlockSize::Max256KB,
@@ -621,17 +677,8 @@ pub fn compress_frame(
     };
     let inner_info = InnerFrameInfo::try_from(info)?;
     let mut encoder = InnerFrameEncoder::with_frame_info(inner_info, Vec::new());
-    if let Err(e) = encoder.write_all(input) {
-        return Err(e.to_string().into_bytes());
-    }
-    let buf = match encoder.finish() {
-        Ok(buf) => buf,
-        Err(e) => return Err(e.to_string().into_bytes()),
-    };
-    if buf.len() > dst_capacity {
-        return Err(b"Output buffer too small".to_vec());
-    }
-    Ok(buf)
+    encoder.write_all(input).map_err(|e| e.to_string().into_bytes())?;
+    encoder.finish().map(|data| CompressedFrame { data }).map_err(|e| e.to_string().into_bytes())
 }
 
 pub fn header_size(src: &[u8]) -> usize {

@@ -3,11 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <optional>
 #include <utility>
 
-#include "absl/base/attributes.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -34,6 +32,10 @@ rs::SliceRef<const uint8_t> ToConstSlice(absl::Span<const char> s) {
       reinterpret_cast<const uint8_t*>(s.data()), s.size()));
 }
 
+// Wraps a caller-provided output buffer as a mutable Rust slice.
+// Callers may pass uninitialized output storage; Rust methods receiving this
+// slice must only write to it and never read uninitialized bytes (relying on
+// Rust t-opsem consensus UCG#414).
 rs::SliceRef<uint8_t> ToMutSlice(absl::Span<char> s) {
   return rs::SliceRef<uint8_t>(
       absl::Span<uint8_t>(reinterpret_cast<uint8_t*>(s.data()), s.size()));
@@ -45,6 +47,35 @@ absl::string_view ToStringView(const rs::Vec<uint8_t>& v) {
 
 absl::string_view ToStringView(rs::SliceRef<const uint8_t> s) {
   return absl::string_view(reinterpret_cast<const char*>(s.data()), s.size());
+}
+
+absl::string_view ErrorMessage(const rs::Vec<uint8_t>& err) {
+  return ToStringView(err);
+}
+
+template <typename Err>
+absl::string_view ErrorMessage(const Err& err) {
+  return ToStringView(err.message());
+}
+
+template <typename In, typename Err>
+absl::Status ToStatus(
+    const rs::Result<In, Err>& result,
+    absl::StatusCode error_code = absl::StatusCode::kInvalidArgument) {
+  if (!result.has_value()) {
+    return absl::Status(error_code, ErrorMessage(result.err()));
+  }
+  return absl::OkStatus();
+}
+
+template <typename Out, typename In, typename Err>
+absl::StatusOr<Out> ToStatusOr(
+    rs::Result<In, Err> result,
+    absl::StatusCode error_code = absl::StatusCode::kInvalidArgument) {
+  if (!result.has_value()) {
+    return absl::Status(error_code, ErrorMessage(result.err()));
+  }
+  return Out(std::move(result).value());
 }
 
 }  // namespace
@@ -78,87 +109,53 @@ VecU8 CompressPrependSizeWithDict(absl::Span<const char> buffer,
 
 absl::StatusOr<size_t> CompressInto(absl::Span<const char> input,
                                     absl::Span<char> output) {
-  auto result = rust::block::compress_into(ToConstSlice(input),
-                                                       ToMutSlice(output));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err().message()));
-  }
-  return std::move(result).value();
+  return ToStatusOr<size_t>(rust::block::compress_into(
+      ToConstSlice(input), ToMutSlice(output)));
 }
 
 absl::StatusOr<size_t> CompressIntoWithDict(absl::Span<const char> input,
                                             absl::Span<char> output,
                                             absl::Span<const char> dict) {
-  auto result = rust::block::compress_into_with_dict(
-      ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err().message()));
-  }
-  return std::move(result).value();
+  return ToStatusOr<size_t>(rust::block::compress_into_with_dict(
+      ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict)));
 }
 
 absl::StatusOr<VecU8> Decompress(absl::Span<const char> buffer,
                                  size_t min_uncompressed_size) {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      rust::block::decompress(ToConstSlice(buffer),
-                                          min_uncompressed_size);
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
-  }
-  return VecU8(std::move(result).value());
+  return ToStatusOr<VecU8>(rust::block::decompress(
+      ToConstSlice(buffer), min_uncompressed_size));
 }
 
 absl::StatusOr<VecU8> DecompressSizePrepended(absl::Span<const char> buffer) {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      rust::block::decompress_size_prepended(ToConstSlice(buffer));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
-  }
-  return VecU8(std::move(result).value());
+  return ToStatusOr<VecU8>(
+      rust::block::decompress_size_prepended(ToConstSlice(buffer)));
 }
 
 absl::StatusOr<VecU8> DecompressWithDict(absl::Span<const char> buffer,
                                          size_t min_uncompressed_size,
                                          absl::Span<const char> dict) {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      rust::block::decompress_with_dict(
-          ToConstSlice(buffer), min_uncompressed_size, ToConstSlice(dict));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
-  }
-  return VecU8(std::move(result).value());
+  return ToStatusOr<VecU8>(rust::block::decompress_with_dict(
+      ToConstSlice(buffer), min_uncompressed_size, ToConstSlice(dict)));
 }
 
 absl::StatusOr<VecU8> DecompressSizePrependedWithDict(
     absl::Span<const char> buffer, absl::Span<const char> dict) {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
+  return ToStatusOr<VecU8>(
       rust::block::decompress_size_prepended_with_dict(
-          ToConstSlice(buffer), ToConstSlice(dict));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
-  }
-  return VecU8(std::move(result).value());
+          ToConstSlice(buffer), ToConstSlice(dict)));
 }
 
 absl::StatusOr<size_t> DecompressInto(absl::Span<const char> input,
                                       absl::Span<char> output) {
-  auto result = rust::block::decompress_into(ToConstSlice(input),
-                                                         ToMutSlice(output));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err().message()));
-  }
-  return std::move(result).value();
+  return ToStatusOr<size_t>(rust::block::decompress_into(
+      ToConstSlice(input), ToMutSlice(output)));
 }
 
 absl::StatusOr<size_t> DecompressIntoWithDict(absl::Span<const char> input,
                                               absl::Span<char> output,
                                               absl::Span<const char> dict) {
-  auto result = rust::block::decompress_into_with_dict(
-      ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err().message()));
-  }
-  return std::move(result).value();
+  return ToStatusOr<size_t>(rust::block::decompress_into_with_dict(
+      ToConstSlice(input), ToMutSlice(output), ToConstSlice(dict)));
 }
 
 }  // namespace block
@@ -246,49 +243,16 @@ FrameInfo ToFrameInfo(InnerFrameInfo inner) {
 }  // namespace
 
 size_t MaximumOutputSize(size_t input_size, const FrameInfo& info) {
-  size_t block_size = 64 * 1024;
-  switch (info.block_size) {
-    case BlockSize::kAuto:
-    case BlockSize::kMax64KB:
-      block_size = 64 * 1024;
-      break;
-    case BlockSize::kMax256KB:
-      block_size = 256 * 1024;
-      break;
-    case BlockSize::kMax1MB:
-      block_size = 1024 * 1024;
-      break;
-    case BlockSize::kMax4MB:
-      block_size = 4 * 1024 * 1024;
-      break;
-    case BlockSize::kMax8MB:
-      block_size = 8 * 1024 * 1024;
-      break;
-  }
-
-  // Max header size: Magic (4) + FLG/BD (2) + ContentSize (8) + DictID (4) + HC
-  // (1) = 19 bytes.
-  size_t header_size = 19;
-
-  // Every block has a 4-byte header, plus optional 4-byte checksum.
-  size_t block_header_size = 4 + (info.block_checksums ? 4 : 0);
-
-  // Calculate worst-case overhead without intermediate `size_t` wraparound.
-  // In the worst case, already buffered data could be `block_size - 1`, so up
-  // to `ceil(input_size / block_size)` blocks plus one full buffered block.
-  size_t q = input_size / block_size;
-  size_t ceil_blocks = (input_size % block_size == 0) ? q : q + 1;
-  size_t nb_blocks = ceil_blocks + 1;
-
-  // Footer: EndMark (4) + optional ContentChecksum (4).
-  size_t footer_size = 4 + (info.content_checksum ? 4 : 0);
-
-  size_t overhead =
-      header_size + (nb_blocks * block_header_size) + block_size + footer_size;
-  if (input_size > std::numeric_limits<size_t>::max() - overhead) {
-    return std::numeric_limits<size_t>::max();
-  }
-  return overhead + input_size;
+  // Convert via `from_u32` directly rather than `ToInnerBlockSize` so
+  // `BlockSize::kMax8MB` stays distinct instead of falling back to 64 KiB, and
+  // default-construct on invalid values instead of using `Variant::Make()` for
+  // OSS Crubit compatibility.
+  rs::Result<InnerBlockSize, rs::Vec<uint8_t>> parsed =
+      InnerBlockSize::from_u32(static_cast<uint32_t>(info.block_size));
+  InnerBlockSize block_size =
+      parsed.has_value() ? std::move(parsed).value() : InnerBlockSize();
+  return rust::frame::maximum_output_size(
+      input_size, block_size, info.block_checksums, info.content_checksum);
 }
 
 MemEncoder::MemEncoder() : encoder_(InnerMemFrameEncoder::new_()) {}
@@ -301,12 +265,13 @@ absl::StatusOr<MemEncoder> MemEncoder::WithFrameInfo(FrameInfo info) {
   if (!inner_info.ok()) {
     return inner_info.status();
   }
-  rs::Result<InnerMemFrameEncoder, rs::Vec<uint8_t>> encoder =
-      InnerMemFrameEncoder::with_frame_info(*inner_info);
-  if (!encoder.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(encoder.err()));
+  absl::StatusOr<InnerMemFrameEncoder> encoder =
+      ToStatusOr<InnerMemFrameEncoder>(
+          InnerMemFrameEncoder::with_frame_info(*inner_info));
+  if (!encoder.ok()) {
+    return encoder.status();
   }
-  return MemEncoder(std::move(encoder).value());
+  return MemEncoder(*std::move(encoder));
 }
 
 absl::StatusOr<FrameInfo> MemEncoder::GetFrameInfo() {
@@ -318,35 +283,19 @@ void MemEncoder::Write(absl::Span<const char> buf) {
 }
 
 absl::StatusOr<VecU8> MemEncoder::Finish() && {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      std::move(encoder_).finish();
-  if (!result.has_value()) {
-    return absl::UnknownError(ToStringView(result.err()));
-  }
-  return VecU8(std::move(result).value());
+  return ToStatusOr<VecU8>(std::move(encoder_).finish(),
+                           absl::StatusCode::kUnknown);
 }
 
 MemDecoder::MemDecoder(absl::Span<const char> input)
-    : data_(input.begin(), input.end()),
-      decoder_(InnerMemFrameDecoder::new_(absl::MakeConstSpan(data_))) {}
+    : decoder_(InnerMemFrameDecoder::new_(ToConstSlice(input))) {}
 
 absl::StatusOr<size_t> MemDecoder::Read(absl::Span<char> output) {
-  rs::Result<std::uint64_t, rs::Vec<uint8_t>> result =
-      decoder_.read(ToMutSlice(output));
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
-  }
-  size_t bytes_read = std::move(result).value();
-  return bytes_read;
+  return ToStatusOr<size_t>(decoder_.read(ToMutSlice(output)));
 }
 
 absl::StatusOr<size_t> MemDecoder::ReadToEnd(VecU8& output) {
-  rs::Result<std::uint64_t, rs::Vec<uint8_t>> result =
-      decoder_.read_to_end(output.vec_);
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
-  }
-  return std::move(result).value();
+  return ToStatusOr<size_t>(decoder_.read_to_end(output.vec_));
 }
 
 FrameEncoder::FrameEncoder() : encoder_(InnerUserMemFrameEncoder::new_()) {}
@@ -359,12 +308,13 @@ absl::StatusOr<FrameEncoder> FrameEncoder::WithFrameInfo(FrameInfo info) {
   if (!inner_info.ok()) {
     return inner_info.status();
   }
-  rs::Result<InnerUserMemFrameEncoder, rs::Vec<uint8_t>> encoder =
-      InnerUserMemFrameEncoder::with_frame_info(*inner_info);
-  if (!encoder.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(encoder.err()));
+  absl::StatusOr<InnerUserMemFrameEncoder> encoder =
+      ToStatusOr<InnerUserMemFrameEncoder>(
+          InnerUserMemFrameEncoder::with_frame_info(*inner_info));
+  if (!encoder.ok()) {
+    return encoder.status();
   }
-  return FrameEncoder(std::move(encoder).value());
+  return FrameEncoder(*std::move(encoder));
 }
 
 absl::StatusOr<FrameInfo> FrameEncoder::GetFrameInfo() {
@@ -373,29 +323,17 @@ absl::StatusOr<FrameInfo> FrameEncoder::GetFrameInfo() {
 
 absl::StatusOr<size_t> FrameEncoder::Write(absl::Span<const char> input,
                                            absl::Span<char> output) {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      encoder_.write(ToConstSlice(input), output.size());
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
+  // Two-step Rust calls avoid passing overlapping `&[u8]` and `&mut [u8]`
+  // slices across FFI when `input` and `output` alias.
+  if (absl::Status status = ToStatus(encoder_.write(ToConstSlice(input)));
+      !status.ok()) {
+    return status;
   }
-  rs::Vec<uint8_t> compressed = std::move(result).value();
-  if (!compressed.empty()) {
-    std::memcpy(output.data(), compressed.data(), compressed.size());
-  }
-  return compressed.size();
+  return ToStatusOr<size_t>(encoder_.drain_into(ToMutSlice(output)));
 }
 
 absl::StatusOr<size_t> FrameEncoder::Finish(absl::Span<char> output) && {
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> result =
-      std::move(encoder_).finish(output.size());
-  if (!result.has_value()) {
-    return absl::InvalidArgumentError(ToStringView(result.err()));
-  }
-  rs::Vec<uint8_t> compressed = std::move(result).value();
-  if (!compressed.empty()) {
-    std::memcpy(output.data(), compressed.data(), compressed.size());
-  }
-  return compressed.size();
+  return ToStatusOr<size_t>(std::move(encoder_).finish(ToMutSlice(output)));
 }
 
 ChunkDecoder::ChunkDecoder() : decoder_(InnerChunkFrameDecoder::new_()) {}

@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <utility>
 
 #include "absl/types/span.h"
 #include "support/rs/result.h"
@@ -11,14 +10,24 @@
 #include "support/rs/vec.h"
 #include "crubit/rust.h"
 
-using rust::frame::DecompressResult;
-using rust::frame::FrameDecoder;
+using ::rust::frame::CompressedFrame;
+using ::rust::frame::DecompressResult;
+using ::rust::frame::FrameDecoder;
 
 namespace {
 
 rs::SliceRef<const uint8_t> ToConstSlice(const void* data, size_t size) {
   return rs::SliceRef<const uint8_t>(
       absl::Span<const uint8_t>(static_cast<const uint8_t*>(data), size));
+}
+
+// Wraps a caller-provided output buffer as a mutable Rust slice.
+// Callers may pass uninitialized output storage; Rust methods receiving this
+// slice must only write to it and never read uninitialized bytes (relying on
+// Rust t-opsem consensus UCG#414).
+rs::SliceRef<uint8_t> ToMutSlice(void* data, size_t size) {
+  return rs::SliceRef<uint8_t>(
+      absl::Span<uint8_t>(static_cast<uint8_t*>(data), size));
 }
 
 }  // namespace
@@ -53,25 +62,25 @@ size_t LZ4F_compressFrame(void* dstBuffer, size_t dstCapacity,
                      LZ4F_noContentChecksum);
   }
 
-  if (srcSize > 0 && srcBuffer == nullptr) {
+  if ((srcSize > 0 && srcBuffer == nullptr) || dstBuffer == nullptr) {
     return static_cast<size_t>(-1);
   }
 
-  rs::Result<rs::Vec<uint8_t>, rs::Vec<uint8_t>> res =
-      rust::frame::compress_frame(
-          ToConstSlice(srcBuffer, srcSize), dstCapacity, block_size_id,
-          block_mode, block_cksum, content_cksum);
+  // Two-step Rust calls avoid passing overlapping `&[u8]` and `&mut [u8]`
+  // slices across FFI when `srcBuffer` and `dstBuffer` alias.
+  rs::Result<CompressedFrame, rs::Vec<uint8_t>> compressed =
+      rust::frame::compress_frame(ToConstSlice(srcBuffer, srcSize),
+                                              block_size_id, block_mode,
+                                              block_cksum, content_cksum);
+  if (!compressed.has_value()) {
+    return static_cast<size_t>(-1);
+  }
+  rs::Result<size_t, rs::Vec<uint8_t>> res =
+      compressed.value().copy_into(ToMutSlice(dstBuffer, dstCapacity));
   if (!res.has_value()) {
     return static_cast<size_t>(-1);
   }
-  rs::Vec<uint8_t> compressed = std::move(res).value();
-  if (!compressed.empty()) {
-    if (dstBuffer == nullptr) {
-      return static_cast<size_t>(-1);
-    }
-    std::memcpy(dstBuffer, compressed.data(), compressed.size());
-  }
-  return compressed.size();
+  return res.value();
 }
 
 size_t LZ4F_headerSize(const void* src, size_t srcSize) {

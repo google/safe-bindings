@@ -1,5 +1,7 @@
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +27,7 @@ using security::crubit_helpers::StringViewFromVecU8;
 // NOTE(b/489126000): Restore Variant::Make() once OSS cargo-cpp_api_from_rust
 // enables Crubit's repr_c_enum_api_v2 feature.
 constexpr uint32_t kBlockSizeAuto = 0;
+constexpr uint32_t kBlockSizeMax64KB = 4;
 constexpr uint32_t kBlockSizeMax8MB = 8;
 constexpr uint32_t kBlockModeLinked = 1;
 
@@ -314,14 +317,198 @@ TEST(FrameApiTest, RejectsMax8MBBlockSizeForCompression) {
                    std::move(frame_info))
                    .has_value());
   EXPECT_FALSE(rust::frame::compress_frame(
-                   SliceFromStringView("hello"), 1024, 8, 0, false, false)
+                   SliceFromStringView("hello"), 8, 0, false, false)
                    .has_value());
 }
 
 TEST(FrameApiTest, RejectsInvalidBlockModeForCompression) {
   EXPECT_FALSE(rust::frame::compress_frame(
-                   SliceFromStringView("hello"), 1024, 4, 2, false, false)
+                   SliceFromStringView("hello"), 4, 2, false, false)
                    .has_value());
+}
+
+TEST(FrameApiTest, MemFrameDecoderOutlivesInputBuffer) {
+  absl::string_view original =
+      "Test data. Test data. Test data. Test data. Test data. Test data.";
+  rust::frame::MemFrameEncoder encoder =
+      rust::frame::MemFrameEncoder::new_();
+  ASSERT_TRUE(encoder.write(SliceFromStringView(original)).has_value());
+  rs::Vec<uint8_t> compressed = std::move(encoder).finish().value();
+
+  auto temp_input =
+      std::make_unique<std::string>(StringViewFromVecU8(compressed));
+  rust::frame::MemFrameDecoder decoder =
+      rust::frame::MemFrameDecoder::new_(
+          SliceFromStringView(*temp_input));
+  temp_input->assign(temp_input->size(), '\0');
+  temp_input.reset();
+
+  rs::Vec<uint8_t> decompressed;
+  rs::Result<std::uint64_t, rs::Vec<uint8_t>> read_result =
+      decoder.read_to_end(decompressed);
+  ASSERT_TRUE(read_result.has_value());
+  EXPECT_EQ(std::move(read_result).value(), original.size());
+  EXPECT_EQ(StringViewFromVecU8(decompressed), original);
+}
+
+TEST(FrameApiTest, UserMemFrameEncoderWriteDrainIntoAndFinish) {
+  absl::string_view original =
+      "Test data. Test data. Test data. Test data. Test data. Test data.";
+  rust::frame::UserMemFrameEncoder encoder =
+      rust::frame::UserMemFrameEncoder::new_();
+  ASSERT_TRUE(encoder.write(SliceFromStringView(original)).has_value());
+
+  std::vector<uint8_t> tiny_output(2, 0x5A);
+  EXPECT_FALSE(
+      encoder.drain_into(rs::SliceRef<uint8_t>(absl::MakeSpan(tiny_output)))
+          .has_value());
+  EXPECT_EQ(tiny_output, (std::vector<uint8_t>{0x5A, 0x5A}));
+
+  std::vector<uint8_t> compressed(1024, 0);
+  rs::Result<size_t, rs::Vec<uint8_t>> drain_result =
+      encoder.drain_into(rs::SliceRef<uint8_t>(absl::MakeSpan(compressed)));
+  ASSERT_TRUE(drain_result.has_value());
+  size_t total_written = std::move(drain_result).value();
+
+  rs::Result<size_t, rs::Vec<uint8_t>> finish_result =
+      std::move(encoder).finish(rs::SliceRef<uint8_t>(
+          absl::MakeSpan(compressed).subspan(total_written)));
+  ASSERT_TRUE(finish_result.has_value());
+  total_written += std::move(finish_result).value();
+
+  rust::frame::MemFrameDecoder decoder =
+      rust::frame::MemFrameDecoder::new_(
+          absl::Span<const uint8_t>(compressed.data(), total_written));
+  rs::Vec<uint8_t> decompressed;
+  rs::Result<std::uint64_t, rs::Vec<uint8_t>> read_result =
+      decoder.read_to_end(decompressed);
+  ASSERT_TRUE(read_result.has_value());
+  EXPECT_EQ(StringViewFromVecU8(decompressed), original);
+}
+
+TEST(FrameApiTest, CompressFrameAndCopyIntoRoundTrip) {
+  absl::string_view original =
+      "Test data. Test data. Test data. Test data. Test data. Test data.";
+  rs::Result<rust::frame::CompressedFrame, rs::Vec<uint8_t>>
+      compressed = rust::frame::compress_frame(
+          SliceFromStringView(original), /*block_size_id=*/4,
+          /*block_mode=*/0, /*block_checksums=*/false,
+          /*content_checksum=*/false);
+  ASSERT_TRUE(compressed.has_value());
+
+  std::vector<uint8_t> tiny_output(2, 0x5A);
+  EXPECT_FALSE(
+      compressed.value()
+          .copy_into(rs::SliceRef<uint8_t>(absl::MakeSpan(tiny_output)))
+          .has_value());
+  EXPECT_EQ(tiny_output, (std::vector<uint8_t>{0x5A, 0x5A}));
+
+  std::vector<uint8_t> output(1024, 0);
+  rs::Result<size_t, rs::Vec<uint8_t>> written = compressed.value().copy_into(
+      rs::SliceRef<uint8_t>(absl::MakeSpan(output)));
+  ASSERT_TRUE(written.has_value());
+
+  rust::frame::MemFrameDecoder decoder =
+      rust::frame::MemFrameDecoder::new_(
+          absl::Span<const uint8_t>(output.data(), written.value()));
+  rs::Vec<uint8_t> decompressed;
+  rs::Result<std::uint64_t, rs::Vec<uint8_t>> read_result =
+      decoder.read_to_end(decompressed);
+  ASSERT_TRUE(read_result.has_value());
+  EXPECT_EQ(StringViewFromVecU8(decompressed), original);
+}
+
+TEST(FrameApiTest, MaximumOutputSizeMatchesCompressFrameBoundAndSaturates) {
+  rs::Result<rust::frame::BlockSize, rs::Vec<uint8_t>>
+      block_size_64k =
+          rust::frame::BlockSize::from_u32(kBlockSizeMax64KB);
+  ASSERT_TRUE(block_size_64k.has_value());
+  EXPECT_EQ(rust::frame::maximum_output_size(
+                12345, block_size_64k.value(), /*block_checksums=*/true,
+                /*content_checksum=*/true),
+            rust::frame::compress_frame_bound(12345));
+
+  rs::Result<rust::frame::BlockSize, rs::Vec<uint8_t>>
+      block_size_8m =
+          rust::frame::BlockSize::from_u32(kBlockSizeMax8MB);
+  ASSERT_TRUE(block_size_8m.has_value());
+  EXPECT_EQ(rust::frame::maximum_output_size(
+                0, block_size_8m.value(), /*block_checksums=*/false,
+                /*content_checksum=*/false),
+            size_t{19 + 4 + 8 * 1024 * 1024 + 4});
+
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  EXPECT_EQ(rust::frame::maximum_output_size(
+                kMax, block_size_64k.value(), /*block_checksums=*/true,
+                /*content_checksum=*/true),
+            kMax);
+  EXPECT_EQ(rust::frame::compress_frame_bound(kMax), kMax);
+}
+
+TEST(FrameApiTest, UserMemFrameEncoderMultipleWritesBufferReuse) {
+  constexpr size_t kChunk1Size = 40 * 1024;
+  constexpr size_t kChunk2Size = 40 * 1024;
+  constexpr size_t kChunk3Size = 60 * 1024;
+  constexpr size_t kTotalSize = kChunk1Size + kChunk2Size + kChunk3Size;
+
+  std::string original(kTotalSize, '\0');
+  for (size_t i = 0; i < kTotalSize; ++i) {
+    original[i] = static_cast<char>((i * 31 + (i / 257)) & 0xFF);
+  }
+
+  rs::Result<rust::frame::BlockSize, rs::Vec<uint8_t>> block_size =
+      rust::frame::BlockSize::from_u32(kBlockSizeMax64KB);
+  ASSERT_TRUE(block_size.has_value());
+  rust::frame::FrameInfo frame_info =
+      rust::frame::FrameInfo();
+  frame_info.block_size = block_size.value();
+  rs::Result<rust::frame::UserMemFrameEncoder, rs::Vec<uint8_t>>
+      encoder_result =
+          rust::frame::UserMemFrameEncoder::with_frame_info(
+              std::move(frame_info));
+  ASSERT_TRUE(encoder_result.has_value());
+  rust::frame::UserMemFrameEncoder encoder =
+      std::move(encoder_result).value();
+
+  std::vector<uint8_t> compressed(
+      rust::frame::maximum_output_size(
+          kTotalSize, block_size.value(), /*block_checksums=*/false,
+          /*content_checksum=*/false),
+      0);
+  size_t total_written = 0;
+
+  absl::string_view full_view(original);
+  for (absl::string_view chunk :
+       {full_view.substr(0, kChunk1Size),
+        full_view.substr(kChunk1Size, kChunk2Size),
+        full_view.substr(kChunk1Size + kChunk2Size)}) {
+    ASSERT_TRUE(encoder.write(SliceFromStringView(chunk)).has_value());
+    rs::Result<size_t, rs::Vec<uint8_t>> drain_result =
+        encoder.drain_into(rs::SliceRef<uint8_t>(
+            absl::MakeSpan(compressed).subspan(total_written)));
+    ASSERT_TRUE(drain_result.has_value());
+    size_t written = std::move(drain_result).value();
+    EXPECT_GT(written, 0);
+    total_written += written;
+  }
+
+  rs::Result<size_t, rs::Vec<uint8_t>> finish_result =
+      std::move(encoder).finish(rs::SliceRef<uint8_t>(
+          absl::MakeSpan(compressed).subspan(total_written)));
+  ASSERT_TRUE(finish_result.has_value());
+  size_t finish_written = std::move(finish_result).value();
+  EXPECT_GT(finish_written, 0);
+  total_written += finish_written;
+
+  rust::frame::MemFrameDecoder decoder =
+      rust::frame::MemFrameDecoder::new_(
+          absl::Span<const uint8_t>(compressed.data(), total_written));
+  rs::Vec<uint8_t> decompressed;
+  rs::Result<std::uint64_t, rs::Vec<uint8_t>> read_result =
+      decoder.read_to_end(decompressed);
+  ASSERT_TRUE(read_result.has_value());
+  EXPECT_EQ(std::move(read_result).value(), original.size());
+  EXPECT_EQ(StringViewFromVecU8(decompressed), original);
 }
 
 }  // namespace
